@@ -1,0 +1,65 @@
+#!/bin/bash
+
+
+message_validation="test_linux"
+
+
+echo
+echo
+echo -e "\033[31m"
+echo "++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
+echo "++++++++++++++++++++++++++++++++ git pull ++++++++++++++++++++++++++++++++"
+echo -en "\033[0m"
+
+git pull
+
+
+git add -A
+
+echo
+
+echo -e "\033[31m"
+echo "++++++++++++++++++++++++++++++++ git status ++++++++++++++++++++++++++++++"
+echo -en "\033[0m"
+
+git status -vv
+
+
+# commentaire
+#exit
+
+
+echo
+echo
+echo "message validation : $message_validation"
+echo
+    
+echo -e "\033[1;32;44m"
+echo "???????????????????????????"
+echo "validation ?"
+echo -n "???????????????????????????"
+echo -e "\033[0m"
+
+read -p ""
+
+
+git commit -m "$message_validation"
+git push
+
+echo
+echo
+
+echo -e "\033[31m"
+echo "++++++++++++++++++++++++++++++++ git status ++++++++++++++++++++++++++++++"
+echo -en "\033[0m"
+
+git status
+
+echo
+echo
+
+
+date
+echo
+
+
