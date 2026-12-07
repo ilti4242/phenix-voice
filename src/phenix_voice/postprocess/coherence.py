@@ -38,6 +38,11 @@ _CLOSING_BRACKETS = ")]}»"
 # Signes qui ne tolèrent jamais d'espace devant (typographie française).
 NO_SPACE_BEFORE = frozenset(".,;:!?)]}»…«'\"")
 
+# Signes doubles français : espace insécable AVANT, espace ordinaire après.
+_DOUBLE_SIGNS = frozenset(";:!?")
+# Symboles précédés d'une espace insécable (pourcentage, monnaies).
+_NBSP_SYMBOLS = frozenset("%€$£")
+
 
 def adapt_typography_to_target(text: str, preceding_char: str | None) -> str:
     """Ajuste l'espace avant un souffle d'après le **caractère réel** du document cible.
@@ -51,6 +56,18 @@ def adapt_typography_to_target(text: str, preceding_char: str | None) -> str:
     before = preceding_char or ""
     starts_with_space = text[0] in " \t\n"
     first = text[0]
+    # Typographie française (sources 06/12) : espace insécable devant les
+    # signes doubles et les symboles monétaires/%, espace à l'intérieur des
+    # guillemets. On n'ajoute jamais d'espace devant un signe simple.
+    if before and (before.isalnum() or before in _CLOSING_BRACKETS):
+        if first in _DOUBLE_SIGNS or (first in _NBSP_SYMBOLS and before.isdigit()):
+            return "\u00a0" + text.lstrip(" \t")
+        if first == "«":
+            return " " + text.lstrip(" \t")
+        if first == "»":
+            return "\u00a0" + text.lstrip(" \t")
+    if first == "»" and before and not before.isspace():
+        return "\u00a0" + text.lstrip(" \t")
     if first in NO_SPACE_BEFORE:
         # Virgule, point, parenthèse fermante… : jamais d'espace ajouté.
         return text.lstrip(" \t") if starts_with_space else text
@@ -84,6 +101,7 @@ def build_contextual_prompt(
     recent_text: str,
     max_chars: int = 400,
     target_text: str | None = None,
+    hint: str = "",
 ) -> str | None:
     """Compose l'`initial_prompt` Whisper avec le contexte récent ET le texte cible lu par UIA.
 
@@ -91,6 +109,8 @@ def build_contextual_prompt(
     contextes sont normalisés et tronqués dans le même budget pour ne pas alourdir
     le décodeur. Le texte cible est ce qui donne à Whisper le vrai contexte de
     phrase (ex. « une » lu dans le document → « pensée » écrit correctement).
+    `hint` est un indice court calculé en RAM par `ContextMemory` (pluriel,
+    caractère précédent) — jamais une nouvelle lecture de l'écran.
     """
     recent = _clip_tail(" ".join((recent_text or "").split()), max_chars)
     target = _clip_tail(" ".join((target_text or "").split()), max(0, max_chars - len(recent) - 1))
@@ -99,6 +119,8 @@ def build_contextual_prompt(
         parts.append(f"Contexte récent : {recent}")
     if target:
         parts.append(f"Texte cible : {target}")
+    if hint:
+        parts.append(hint.strip())
     if not parts:
         return base or None
     if not base or not base.strip():
@@ -160,8 +182,23 @@ def _starts_new_sentence(previous_text: str | None) -> bool:
 # Mots que le STT peut légitimement écrire en majuscules : on ne les normalise pas.
 _KNOWN_ACRONYMS = frozenset(
     {
-        "amd", "nvidia", "otan", "gpu", "cpu", "vram", "directml", "onnx",
-        "windows", "lora", "mfa", "uia", "ui", "phénix", "phenix", "ia", "rtx",
+        "amd",
+        "nvidia",
+        "otan",
+        "gpu",
+        "cpu",
+        "vram",
+        "directml",
+        "onnx",
+        "windows",
+        "lora",
+        "mfa",
+        "uia",
+        "ui",
+        "phénix",
+        "phenix",
+        "ia",
+        "rtx",
     }
 )
 _WORD_TOKENS = re.compile(r"[A-Za-zÀ-ÿŒœÆæ]+(?:['’][A-Za-zÀ-ÿŒœÆæ]+)*")
@@ -173,6 +210,7 @@ def _normalize_shouted_words(text: str) -> str:
     Les acronymes connus (AMD, NVIDIA, OTAN…) et les noms propres déjà en casse
     normale sont préservés : c'est la casse voulue, pas un artefact du décodage.
     """
+
     def repl(match: re.Match[str]) -> str:
         word = match.group(0)
         # Seuls les mots ENTIÈREMENT majuscules sont des cris du STT.

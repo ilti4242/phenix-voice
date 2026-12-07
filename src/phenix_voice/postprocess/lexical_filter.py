@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -20,14 +21,41 @@ _WORD_RE = re.compile(r"[A-Za-zÀ-ÿŒœÆæ]+(?:['’][A-Za-zÀ-ÿŒœÆæ]+)*"
 # Acronymes techniques du projet, déjà préservés de la normalisation de casse.
 _TECHNICAL_WORDS = frozenset(
     {
-        "amd", "nvidia", "otan", "gpu", "cpu", "vram", "directml", "onnx",
-        "windows", "lora", "mfa", "uia", "ui", "phénix", "phenix", "ia", "rtx",
+        "amd",
+        "nvidia",
+        "otan",
+        "gpu",
+        "cpu",
+        "vram",
+        "directml",
+        "onnx",
+        "windows",
+        "lora",
+        "mfa",
+        "uia",
+        "ui",
+        "phénix",
+        "phenix",
+        "ia",
+        "rtx",
     }
 )
 
 
+_PERSONAL_CACHE: tuple[float, set[str]] | None = None
+_PERSONAL_TTL_S = 30.0
+
+
 def load_personal_vocabulary() -> set[str]:
-    """Mots écrits par l'utilisateur et acceptés malgré le dictionnaire."""
+    """Mots écrits par l'utilisateur et acceptés malgré le dictionnaire.
+
+    Cache TTL 30 s (retour 06/12) : le vocabulaire ne change qu'après une
+    validation explicite, il est inutile de rouvrir les fichiers à chaque souffle.
+    """
+    global _PERSONAL_CACHE
+    now = time.monotonic()
+    if _PERSONAL_CACHE is not None and now - _PERSONAL_CACHE[0] < _PERSONAL_TTL_S:
+        return _PERSONAL_CACHE[1]
     words = {w.casefold() for w in _TECHNICAL_WORDS}
     try:
         words.update(w.casefold() for w in SpokenFormStore().forms.values())
@@ -42,6 +70,7 @@ def load_personal_vocabulary() -> set[str]:
                     words.update({str(key).casefold(), str(value).casefold()})
     except (OSError, ValueError, TypeError):
         pass
+    _PERSONAL_CACHE = (now, words)
     return words
 
 
@@ -57,9 +86,6 @@ def filter_alternatives(
         words = [m.group(0) for m in _WORD_RE.finditer(alt or "")]
         if not words:
             continue
-        if all(
-            w.casefold() in personal or is_valid(w)
-            for w in words
-        ):
+        if all(w.casefold() in personal or is_valid(w) for w in words):
             kept.append(alt)
     return kept

@@ -19,7 +19,6 @@ et booléens de succès (`create_snapshot`, `restore_snapshot`).
 from __future__ import annotations
 
 import ctypes
-import json
 import shutil
 import time
 from dataclasses import dataclass
@@ -27,6 +26,9 @@ from pathlib import Path
 
 import numpy as np
 import wave
+
+from phenix_voice.profile.log_policy import should_log_action, should_log_segment
+from phenix_voice.profile.log_writer import AsyncWriter
 
 try:
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -162,6 +164,12 @@ class SessionTraceLogger:
         self.audio_dir = Path(audio_dir)
         self.log_path = Path(log_path)
         self.max_audio_files = max_audio_files
+        self._writer = AsyncWriter()
+        self._since_prune = 0
+
+    def close(self) -> None:
+        """Vide la file du writer asynchrone et ferme ses handles."""
+        self._writer.close()
 
     def log(
         self,
@@ -182,39 +190,44 @@ class SessionTraceLogger:
         Retourne l'horodatage `YYYYmmdd_HHMMSS` du segment, ou `None` si la
         journalisation a échoué (jamais d'exception propagée).
         """
-        try:
-            self.audio_dir.mkdir(parents=True, exist_ok=True)
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
-            ts = time.strftime("%Y%m%d_%H%M%S")
-            audio_rel: str | None = None
-            if audio_pcm is not None and len(audio_pcm) > 0:
-                wav_path = self.audio_dir / f"seg_{ts}.wav"
-                pcm16 = np.clip(audio_pcm * 32767.0, -32768, 32767).astype(np.int16)
-                with wave.open(str(wav_path), "wb") as wf:
-                    wf.setnchannels(1)
-                    wf.setsampwidth(2)
-                    wf.setframerate(16000)
-                    wf.writeframes(pcm16.tobytes())
-                audio_rel = str(wav_path)
-                self._prune_audio()
-
-            record = {
-                "ts": ts,
-                "clock": time.strftime("%H:%M:%S"),
-                "raw_stt": raw_stt,
-                "arbitrated": arbitrated,
-                "intent": intent,
-                "injected": injected,
-                "alts": (alternatives or [])[:4],
-                "audio": audio_rel,
-            }
-            if extra:
-                record.update(extra)
-            with open(self.log_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(record, ensure_ascii=False) + "\n")
-            return ts
-        except Exception:
+        if not should_log_segment():
             return None
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        record = {
+            "ts": ts,
+            "clock": time.strftime("%H:%M:%S"),
+            "raw_stt": raw_stt,
+            "arbitrated": arbitrated,
+            "intent": intent,
+            "injected": injected,
+            "alts": (alternatives or [])[:4],
+            "audio": str(self.audio_dir / f"seg_{ts}.wav") if audio_pcm is not None else None,
+        }
+        if extra:
+            record.update(extra)
+
+        def task() -> None:
+            try:
+                if audio_pcm is not None and len(audio_pcm) > 0:
+                    self.audio_dir.mkdir(parents=True, exist_ok=True)
+                    wav_path = Path(record["audio"])
+                    pcm16 = np.clip(audio_pcm * 32767.0, -32768, 32767).astype(np.int16)
+                    with wave.open(str(wav_path), "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(16000)
+                        wf.writeframes(pcm16.tobytes())
+                self._writer.write_jsonl_now(self.log_path, record)
+                self._since_prune += 1
+                # Plus de `glob` + `stat` sur ~300 fichiers à chaque segment.
+                if self._since_prune >= 20:
+                    self._since_prune = 0
+                    self._prune_audio()
+            except (OSError, TypeError, ValueError):
+                return
+
+        self._writer.submit(task)
+        return ts
 
     def _prune_audio(self) -> None:
         """Supprime les WAV les plus anciens au-delà de `max_audio_files` (best-effort)."""
@@ -261,6 +274,12 @@ class InjectionTraceLogger:
         self.log_path = Path(log_path)
         self.session_id = session_id or time.strftime("session_%Y%m%d_%H%M%S")
         self._current_segment: dict | None = None
+        self._writer = AsyncWriter()
+        self._foreground_cache: tuple[float, int, str] | None = None
+
+    def close(self) -> None:
+        """Vide la file du writer asynchrone et ferme ses handles."""
+        self._writer.close()
 
     def set_segment_context(
         self,
@@ -288,6 +307,47 @@ class InjectionTraceLogger:
         """Dissocie le contexte de segment (fin du segment dicté)."""
         self._current_segment = None
 
+    def set_foreground(self, hwnd: int, title: str) -> None:
+        """Reçoit la fenêtre active calculée par le thread GUI (évite un appel Win32)."""
+        self._foreground_cache = (time.monotonic(), int(hwnd or 0), str(title or ""))
+
+    def _foreground_cached(self) -> tuple[int, str]:
+        """HWND/titre mis en cache 5 s : évite un appel Win32 à chaque événement.
+
+        Retour terrain 06/12 : `GetForegroundWindow`/`GetWindowTextW` sur une
+        fenêtre Chromium occupée bloquait le thread STT au milieu d'un souffle.
+        """
+        now = time.monotonic()
+        cached = self._foreground_cache
+        if cached is not None and now - cached[0] < 5.0:
+            return cached[1], cached[2]
+        result = _get_foreground_window_info()
+        self._foreground_cache = (now, result[0], result[1])
+        return result
+
+    def log_action_now(self, action: str, **details) -> None:
+        """Écrit une ligne JSONL SYNCHRONEMENT, sans appel Win32 (diagnostic).
+
+        Utilisé pour les étapes `stt_stage` : même si l'application est tuée,
+        la dernière étape atteinte reste dans le journal.
+        """
+        if not should_log_action(action):
+            return
+        try:
+            record = {
+                "ts": time.strftime("%Y%m%d_%H%M%S"),
+                "clock": time.strftime("%H:%M:%S"),
+                "mono": round(time.monotonic(), 6),
+                "session_id": self.session_id,
+                "action": action,
+            }
+            for key, value in details.items():
+                if value is not None:
+                    record[key] = value
+            self._writer.write_jsonl_now(self.log_path, record)
+        except (OSError, TypeError, ValueError):
+            pass
+
     def log_action(self, action: str, **details) -> None:
         """Ajoute une ligne JSONL : horodatage, fenêtre active, contexte + `details`.
 
@@ -296,9 +356,10 @@ class InjectionTraceLogger:
         Aucune exception propagée : un problème de journalisation ne doit pas
         interrompre la dictée.
         """
+        if not should_log_action(action):
+            return
         try:
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
-            hwnd, title = _get_foreground_window_info()
+            hwnd, title = self._foreground_cached()
             record = {
                 "ts": time.strftime("%Y%m%d_%H%M%S"),
                 "clock": time.strftime("%H:%M:%S"),
@@ -313,8 +374,7 @@ class InjectionTraceLogger:
             for k, v in details.items():
                 if v is not None:
                     record[k] = v
-            with open(self.log_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            self._writer.write_jsonl(self.log_path, record)
         except (OSError, TypeError, ValueError):
             # Journaliser ne doit jamais interrompre la dictée.
             pass

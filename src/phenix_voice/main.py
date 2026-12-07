@@ -5,9 +5,9 @@ Correction Anti-Dérive & Contrôle Micro 3 États sans conflit avec Dragon).
 from __future__ import annotations
 
 import argparse
-import json
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from pathlib import Path
 import queue
 import sys
 import threading
@@ -15,6 +15,7 @@ import time
 import traceback
 from typing import Any
 import numpy as np
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
 from phenix_voice.profile.snapshot import (
@@ -33,9 +34,19 @@ from phenix_voice.postprocess.coherence import (
     adapt_typography_to_target,
     build_contextual_prompt,
 )
+from phenix_voice.postprocess.context_memory import ContextMemory
 from phenix_voice.postprocess.plausibility import PlausibilityArbitrator
 from phenix_voice.postprocess.agreement import merge_agreement_alternatives
 from phenix_voice.postprocess.grammar import build_grammar_checker
+from phenix_voice.postprocess.hallucination import (
+    filter_hallucinations,
+    is_hallucination,
+)
+from phenix_voice.postprocess.homophones import merge_homophone_alternatives
+from phenix_voice.postprocess.language_model import (
+    LocalLanguageModel,
+    validated_sentences,
+)
 from phenix_voice.postprocess.lexical_filter import (
     filter_alternatives,
     load_personal_vocabulary,
@@ -45,6 +56,11 @@ from phenix_voice.postprocess.suggestion_origins import (
     sort_by_origin,
 )
 from phenix_voice.postprocess.suggestion_metrics import exclude_seen
+from phenix_voice.postprocess.suggestion_scorer import (
+    choose_best_text,
+    load_choice_frequencies,
+    rank_alternatives,
+)
 from phenix_voice.postprocess.punctuation import (
     HybridPunctuationProcessor,
     SpellingCasingState,
@@ -162,13 +178,27 @@ class PhenixVoiceController(CorrectionMixin, MicStateMixin):
         self._help_visible = False
         self._pending_correction_text = ""
         self._uia_correction_span = None  # plage UIA en cours de correction (« Corriger X »)
+        self._shadow_correction = None  # repli « Corriger X » sur le texte dicté
         self._seen_alternatives: set[str] = set()  # évite de re-proposer la même hypothèse au redit
+        self._rejected_grammar: set[str] = set()  # correctifs grammaticaux refusés (session)
+        self._target_miss_logged = False  # une seule trace UIA manquée par session
+        self.context_memory = ContextMemory()  # contexte inter-souffles en RAM (sans UIA bloquant)
+        self._transcribing_since = 0.0  # horodatage du début de transcription (watchdog)
+        self._last_stage = ""  # dernière étape atteinte, jointe au diagnostic de blocage
+        self._watchdog = QTimer()
+        self._watchdog.timeout.connect(self._check_transcription_watchdog)
+        self._watchdog.start(2000)
         self._spelling_mode = False  # Mode épellation (alphabet radio international)
         self._spelling_casing = SpellingCasingState()  # casse « Majuscule / Tout en majuscules »
         self._spelling_from_correction = False  # fenêtre d'épellation ouverte depuis la correction
         self._correction_target_hwnd: int = (
             0  # fenêtre cible à restaurer avant injection de correction manuelle
         )
+        # Cache de fenêtres rempli PAR LE THREAD GUI : le thread STT ne touche
+        # jamais à `winId()` ni à `GetForegroundWindow()` (cause du blocage 06/12).
+        self._own_hwnds: frozenset[int] = frozenset()
+        self._foreground_hwnd = 0
+        self._foreground_title = ""
         self._studio_window: Any = None  # Studio d'étalonnage ouvert depuis l'app
         self._sleep_before_studio = False  # dictée en veille pendant l'étalonnage ?
 
@@ -176,6 +206,11 @@ class PhenixVoiceController(CorrectionMixin, MicStateMixin):
         self.trace_logger = SessionTraceLogger()
         self.injection_logger = InjectionTraceLogger(session_id=self._session_id)
         self.snapshot_manager = ProfileSnapshotManager()
+        # Un seul thread pour le profil : snapshot puis sauvegarde, dans cet ordre
+        # (garde-fou anti-dérive), sans geler le thread GUI (issue #12).
+        self.profile_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="PhenixProfile"
+        )
 
         self.shadow_buffer = ShadowBuffer(action_logger=self.injection_logger.log_action)
         self.arbitrator = PlausibilityArbitrator(enable_strict_dictionary=strict_dictionary)
@@ -184,6 +219,9 @@ class PhenixVoiceController(CorrectionMixin, MicStateMixin):
         self._last_target_text = ""  # cache UIA du dernier souffle (une seule lecture par segment)
         # Contrôle grammatical inter-souffles : optionnel, jamais automatique (issue #23).
         self.grammar_checker = build_grammar_checker()
+        # Modèle de langue local : base générale + affinage sur corrections validées.
+        self.language_model = LocalLanguageModel()
+        self.language_model.seed(validated_sentences())
         self.processor = HybridPunctuationProcessor(enable_strict_dictionary=strict_dictionary)
         self.protector = AcousticCommandProtector()
         self.engine: WhisperDirectMLEngine | None = None
@@ -216,7 +254,11 @@ class PhenixVoiceController(CorrectionMixin, MicStateMixin):
             on_replay_segment=self.replay_last_segment,
             # Correctifs grammaticaux : remplacer les souffles de la phrase sur validation
             on_apply_grammar=self.apply_grammar_replacement,
+            # Bouton « ✗ Refuser » : la suggestion écartée ne rouvre pas la fenêtre.
+            on_reject_grammar=self.reject_grammar_fix,
         )
+        # Premier remplissage du cache de fenêtres depuis le thread GUI.
+        self._refresh_window_cache()
 
         self.segmenter = BreathSegmenter(on_speech_state_change=self._on_speech_state_change)
         self.capture = MicrophoneCapture(
@@ -387,7 +429,8 @@ class PhenixVoiceController(CorrectionMixin, MicStateMixin):
                 "• <b>« Effacer ça »</b> : supprimer le dernier souffle<br>"
                 "• <b>« Annuler sans apprendre »</b> : effacer le dernier souffle SANS apprendre (bafouillage / fausse manip)<br>"
                 "• <b>« Presser Entrée »</b> : appuyer sur Entrée<br>"
-                "• <b>« Point à la ligne »</b>, <b>« Nouveau paragraphe »</b>, <b>« Virgule »</b>, <b>« Point d'interrogation »</b> etc.<br>"
+                "• <b>« Point à la ligne »</b>, <b>« Nouveau paragraphe »</b>, <b>« Virgule »</b>, <b>« Point d'interrogation »</b> etc. "
+                "(dans un chat, le saut de ligne utilise <b>Maj+Entrée</b> pour ne pas envoyer le message)<br>"
                 "• <b>« Astérisque », « Arobase », « Esperluette », « Dièse »…</b> : insèrent le symbole correspondant<br>"
                 "• Formes ambiguës <b>« Euro », « Dollar », « Paragraphe », « Pourcentage »…</b> : le symbole s'écrit d'office ; <b>« Choisir un »</b> (symbole) / <b>« Choisir deux »</b> (le mot) propose le choix dans le champ, à valider<br>"
                 + common
@@ -450,16 +493,31 @@ class PhenixVoiceController(CorrectionMixin, MicStateMixin):
 
                 if not self.is_sleeping:
                     self.hud.set_state(MicState.TRANSCRIBING)
+                    self._transcribing_since = time.monotonic()
+                self._stage("segment_start")
 
-                fp_match = acoustic_match_for_mode(
-                    self.protector, segment, self._spelling_mode
-                )
+                fp_match = acoustic_match_for_mode(self.protector, segment, self._spelling_mode)
                 # Issue #25 : le texte du document cible (lu via UIA, sans OCR)
                 # est ajouté AVANT la transcription — comme Dragon, on profite
                 # du mot précédent pour écrire le suivant directement juste.
+                # 06/12 : aucun appel UIA profond ni ControlFromHandle ici —
+                # le chemin chaud ne touche que le contrôle focalisé (repli
+                # historique). La cible n'est liée qu'à l'ouverture de la
+                # correction, hors du thread de transcription.
                 target = self.target_reader.read()
                 self._last_target_text = target.text if target else ""
+                if target is None and not self._target_miss_logged:
+                    self._target_miss_logged = True
+                    self.injection_logger.log_action(
+                        "target_read_miss",
+                        diagnostic=str(getattr(self.target_reader, "last_diagnostic", "?")),
+                        hwnd=int(getattr(self.target_reader, "target_hwnd", 0) or 0),
+                    )
+                self._stage("target_read")
                 prompt_ctx = self.shadow_buffer.recent_context()
+                # Mémoire de contexte : texte réellement lu si UIA a répondu,
+                # sinon texte déjà dicté. Aucun appel système ici.
+                self.context_memory.observe(target.text if target else prompt_ctx)
                 retrying = bool(self._correction_open)
                 result = self.engine.transcribe(
                     segment,
@@ -467,11 +525,13 @@ class PhenixVoiceController(CorrectionMixin, MicStateMixin):
                         self.initial_prompt,
                         prompt_ctx,
                         target_text=target.text if target else None,
+                        hint=self.context_memory.prompt_hint(),
                     ),
                     # Redire pendant une correction doit proposer de NOUVELLES
                     # hypothèses : on force le beam (2 hypothèses complètes).
                     beam_alternatives=retrying,
                 )
+                self._stage("transcribed")
                 if retrying:
                     self.injection_logger.log_action(
                         "correction_retry", alternatives=len(result.alternatives)
@@ -490,6 +550,58 @@ class PhenixVoiceController(CorrectionMixin, MicStateMixin):
                     recent_context_text=prompt_ctx or recent_ctx,
                     acoustic_fp_match=fp_match,
                 )
+                self._stage("arbitrated")
+
+                # Garde-fou 06/12 : un texte STT démesuré (hallucination qui se
+                # répète) faisait bloquer l'analyse. On borne AVANT tout travail.
+                self._stage("hallucination_raw")
+                if len(arbitrated.best_text) > 2000:
+                    self.injection_logger.log_action(
+                        "stt_text_capped", length=len(arbitrated.best_text)
+                    )
+                    arbitrated = replace(arbitrated, best_text=arbitrated.best_text[:2000])
+
+                # Hallucination Whisper connue (14/11, 05/12) : sur du bruit, le
+                # décodeur écrit « Sous-titrage … Radio-Canada ». On rejette le
+                # souffle AVANT insertion et avant commande, sans toucher à l'audio.
+                self._stage("hallucination_arb")
+                if is_hallucination(result.text) or is_hallucination(arbitrated.best_text):
+                    self.injection_logger.log_action(
+                        "hallucination_discarded",
+                        raw_stt=result.text,
+                        arbitrated=arbitrated.best_text,
+                    )
+                    arbitrated = replace(arbitrated, best_text="", ranked_alternatives=[])
+                self._stage("hallucination_checked")
+
+                # Chantier cœur : utiliser le score de plausibilité aussi en dictée
+                # directe, sauf quand le filet acoustique a déjà tranché une
+                # commande vitale. On ne remplace que sur marge nette.
+                personal = load_personal_vocabulary()
+                frequencies = load_choice_frequencies()
+                self._stage("scoring_loaded")
+                if fp_match is None and arbitrated.ranked_alternatives:
+                    context_text = " ".join(
+                        part for part in (prompt_ctx, target.text if target else "") if part
+                    )
+                    chosen, changed = choose_best_text(
+                        arbitrated.best_text,
+                        arbitrated.ranked_alternatives,
+                        arbitrated.best_text,
+                        context_text,
+                        personal,
+                        self.grammar_checker.is_valid,
+                        frequencies,
+                        self.language_model,
+                    )
+                    if changed:
+                        self.injection_logger.log_action(
+                            "direct_rerank",
+                            before=arbitrated.best_text,
+                            after=chosen,
+                        )
+                        arbitrated = replace(arbitrated, best_text=chosen)
+                self._stage("reranked")
 
                 if not arbitrated.best_text:
                     if not self.is_sleeping and not self.is_muted:
@@ -503,6 +615,7 @@ class PhenixVoiceController(CorrectionMixin, MicStateMixin):
                     # entre souffles (pas de majuscule automatique en tête de souffle).
                     previous_text=recent_ctx,
                 )
+                self._stage("processed")
 
                 # Alternatives de correction nettoyées avec les MÊMES règles que le
                 # texte dicté (ponctuation dictée, symboles, casse/espaces), choix
@@ -514,58 +627,54 @@ class PhenixVoiceController(CorrectionMixin, MicStateMixin):
                         previous_text=recent_ctx,
                         chosen_text=(processed.text_to_inject or arbitrated.best_text),
                     )
+                    base_text = processed.text_to_inject or arbitrated.best_text
+                    # Retour terrain 05/12 : ni hallucination de sous-titrage, ni
+                    # « correction » rigoureusement identique au texte dicté.
+                    cleaned_alts = filter_hallucinations(cleaned_alts)
+                    cleaned_alts = [
+                        alt
+                        for alt in cleaned_alts
+                        if alt.strip().casefold() != base_text.strip().casefold()
+                    ]
                     # Issue #26 : on écarte les hypothèses contenant des mots
                     # inconnus du dictionnaire, sauf s'ils appartiennent au
                     # vocabulaire personnel. Le texte principal n'est pas touché.
+                    # `personal` et `frequencies` ont déjà été chargés pour le
+                    # rerank de dictée directe (une seule lecture par souffle).
                     cleaned_alts = filter_alternatives(
                         cleaned_alts,
                         self.grammar_checker.is_valid,
-                        load_personal_vocabulary(),
+                        personal,
                     )
                     # Issue #23-b : les combinaisons de deux substitutions (bruit
                     # probable) passent APRÈS les hypothèses à une position.
-                    cleaned_alts = sort_by_origin(
-                        processed.text_to_inject or arbitrated.best_text, cleaned_alts
+                    cleaned_alts = sort_by_origin(base_text, cleaned_alts)
+                    # Chantier cœur : score de pertinence utilisant le texte
+                    # réel du document cible, le lexique personnel et les
+                    # corrections que l'utilisateur a validées.
+                    context_text = " ".join(
+                        part for part in (prompt_ctx, target.text if target else "") if part
+                    )
+                    cleaned_alts = rank_alternatives(
+                        cleaned_alts,
+                        base_text,
+                        context_text,
+                        personal,
+                        self.grammar_checker.is_valid,
+                        frequencies,
+                        classify_alternatives(base_text, cleaned_alts),
+                        self.language_model,
                     )
                     if retrying:
                         cleaned_alts = exclude_seen(cleaned_alts, self._seen_alternatives)
                     self._seen_alternatives.update(cleaned_alts)
                     arbitrated = replace(arbitrated, ranked_alternatives=cleaned_alts)
+                self._stage("alternatives")
 
-                # Journalisation diagnostique
-                try:
-                    log_dir = Path("logs")
-                    log_dir.mkdir(parents=True, exist_ok=True)
-                    with open(log_dir / "dictation_debug.jsonl", "a", encoding="utf-8") as lf:
-                        lf.write(
-                            json.dumps(
-                                {
-                                    "ts": time.strftime("%H:%M:%S"),
-                                    "dur_s": round(result.audio_duration_s, 2),
-                                    "ms": round(result.total_ms, 0),
-                                    # Champs déjà calculés par le moteur : on les
-                                    # exploite pour le diagnostic latence (issue #6).
-                                    "enc_ms": round(result.encoder_ms, 0),
-                                    "dec_ms": round(result.decoder_ms, 0),
-                                    "beam_ms": round(result.beam_ms, 0),
-                                    "bucket": result.bucket_frames,
-                                    "provider": result.provider,
-                                    "raw_stt": result.text,
-                                    "arbitrated": arbitrated.best_text,
-                                    "plaus": round(arbitrated.plausibility_score, 2),
-                                    "conf": round(result.confidence, 2),
-                                    "intent": processed.intent.value,
-                                    "injected": processed.text_to_inject,
-                                    "alts": arbitrated.ranked_alternatives[:9],
-                                },
-                                ensure_ascii=False,
-                            )
-                            + "\n"
-                        )
-                except (OSError, TypeError, ValueError) as exc:
-                    self.injection_logger.log_action(
-                        "dictation_log_failed", error=repr(exc)
-                    )
+                self._stage("alternatives_ready")
+
+                # Issue #10 : une seule source de vérité, `logs/session_trace.jsonl`
+                # (écrit par `trace_logger`, avec latence et alternatives).
 
                 # Trace de session avec audio (rotation bornée) pour savoir ce qui a été réellement dit
                 seg_ts = self.trace_logger.log(
@@ -604,6 +713,7 @@ class PhenixVoiceController(CorrectionMixin, MicStateMixin):
                     )
 
                 # Routage des intentions (table intent -> handler, issue #18)
+                self._stage("dispatch")
                 dispatch_intent(self, processed, result, segment, arbitrated)
                 continue
             except Exception as e:
@@ -626,6 +736,46 @@ class PhenixVoiceController(CorrectionMixin, MicStateMixin):
                     self.injection_logger.log_action(
                         "cleanup_failed", where="reset_hud_state", error=repr(exc)
                     )
+            finally:
+                # Souffle terminé (ou abandonné) : le watchdog ne doit plus
+                # considérer la transcription comme en cours.
+                self._transcribing_since = 0.0
+
+    def _stage(self, stage: str) -> None:
+        """Journalise l'étape atteinte par un souffle (diagnostic des blocages)."""
+        self._last_stage = stage
+        if os.environ.get("PHENIX_TRACE_STAGES", "1") == "0":
+            return
+        now = getattr(self.injection_logger, "log_action_now", None)
+        if now is not None:
+            now("stt_stage", stage=stage)
+        else:
+            self.injection_logger.log_action("stt_stage", stage=stage)
+
+    def _check_transcription_watchdog(self) -> None:
+        """Débloque l'indicateur si un souffle reste en transcription trop longtemps."""
+        # Ce timer vit dans le thread GUI : c'est ici (et seulement ici) que l'on
+        # interroge Qt/Win32 pour alimenter le cache utilisé par le thread STT.
+        refresh = getattr(self, "_refresh_window_cache", None)
+        if refresh is not None:
+            refresh()
+        since = getattr(self, "_transcribing_since", 0.0)
+        if not since or not getattr(self, "_running", False):
+            return
+        elapsed = time.monotonic() - since
+        if elapsed < _STT_STALL_S:
+            return
+        self._transcribing_since = 0.0
+        self.injection_logger.log_action(
+            "transcription_stalled",
+            seconds=round(elapsed, 1),
+            stage=getattr(self, "_last_stage", ""),
+        )
+        if not self.is_muted and not self.is_sleeping:
+            self.hud.set_state(MicState.LISTENING)
+        self.hud.set_transcript(
+            "", 0.0, "[Transcription interrompue — redictez ou ouvrez la correction]"
+        )
 
     def shutdown(self) -> None:
         """Arrête proprement les moniteurs, la capture audio, le thread STT et ferme l'application Qt."""
@@ -639,16 +789,26 @@ class PhenixVoiceController(CorrectionMixin, MicStateMixin):
             spelling_mode=self._spelling_mode,
         )
         self._running = False
+        self._watchdog.stop()
         try:
             self._segment_queue.put_nowait(None)
         except queue.Full:
             pass
         self.input_monitor.stop()
         self.capture.stop()
+        # Vide les writers asynchrones avant de quitter (issues #11/#12).
+        self.trace_logger.close()
+        self.injection_logger.close()
+        self.profile_executor.shutdown(wait=True)
         self.hud.close()
         app = QApplication.instance()
         if app is not None:
             app.quit()
+
+
+# Au-delà de ce délai sans nouvelle étape, le souffle est considéré bloqué.
+# Valeur volontairement large : une transcription GPU légitime prend ~350 ms.
+_STT_STALL_S = 20.0
 
 
 # --- Table de routage des intentions (issue #18) ------------------------------
@@ -1022,6 +1182,11 @@ def _handle_dictation(
             # Le texte UIA a déjà été lu avant la transcription : on réutilise
             # ce cache au lieu de faire une seconde lecture coûteuse.
             preceding = getattr(ctrl, "_last_target_text", "")
+            memory = getattr(ctrl, "context_memory", None)
+            if not preceding and memory is not None:
+                # UIA muette (Chromium) : la mémoire RAM garde le dernier
+                # caractère utile, y compris une parenthèse tapée à la main.
+                preceding = memory.preceding_char()
             if preceding:
                 inject_text = adapt_typography_to_target(inject_text, preceding[-1])
             seg_alternatives = (
@@ -1035,6 +1200,14 @@ def _handle_dictation(
                 # (même grammaticalement fautives au contexte près) ;
                 # le texte écrit par défaut, lui, reste correct.
                 seg_alternatives = merge_agreement_alternatives(inject_text, seg_alternatives)
+                # Hypothèses d'homophones (retour 05/12) : « a/à », « son/sont »…
+                # Le moteur phonémique local ne touche pas au texte écrit.
+                seg_alternatives = merge_homophone_alternatives(inject_text, seg_alternatives)
+                seg_alternatives = filter_alternatives(
+                    seg_alternatives,
+                    ctrl.grammar_checker.is_valid,
+                    load_personal_vocabulary(),
+                )
             if not show_symbol_popup:
                 # Une popup de symbole éventuellement ouverte sur un segment précédent est obsolète.
                 ctrl.hud.hide_symbol_choice()
@@ -1060,6 +1233,8 @@ def _handle_dictation(
                 alternative_origins=suggestion_origins,
                 audio_pcm=segment,
             )
+            if memory is not None:
+                memory.observe(inject_text)
             if ctrl._spelling_mode:
                 # Miroir dans la fenêtre d'épellation (insertion directe)
                 ctrl.hud.append_spelling_text(inject_text)
@@ -1144,15 +1319,11 @@ _COMMAND_HANDLERS = {
 }
 
 
-def _handle_command(
-    ctrl: Any, processed: Any, result: Any, segment: Any, arbitrated: Any
-) -> None:
+def _handle_command(ctrl: Any, processed: Any, result: Any, segment: Any, arbitrated: Any) -> None:
     """Dispatche une commande paramétrée vers son handler (table, pas d'enum)."""
     handler = _COMMAND_HANDLERS.get(processed.command_name)
     if handler is None:
-        ctrl.injection_logger.log_action(
-            "unknown_command", name=processed.command_name
-        )
+        ctrl.injection_logger.log_action("unknown_command", name=processed.command_name)
         return
     handler(ctrl, processed)
 

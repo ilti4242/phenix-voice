@@ -8,7 +8,10 @@ du document. Une interface abstraite garde le portage Linux/macOS possible.
 
 from __future__ import annotations
 
+import contextlib
 import os
+import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -34,7 +37,7 @@ class TargetText:
 class TargetTextReader(Protocol):
     """Interface commune : lecture, recherche d'occurrences et remplacement validé."""
 
-    def read(self) -> TargetText | None: ...
+    def read(self, deep: bool = False) -> TargetText | None: ...
 
     def find(self, text: str) -> list[Span]: ...
 
@@ -48,7 +51,10 @@ class TargetTextReader(Protocol):
 class NoOpTargetReader:
     """Implémentation par défaut : aucune dépendance UI, aucune lecture."""
 
-    def read(self) -> TargetText | None:
+    target_hwnd = 0
+    last_diagnostic = "uia-desactive"
+
+    def read(self, deep: bool = False) -> TargetText | None:
         """Retourne toujours `None`."""
         return None
 
@@ -72,57 +78,182 @@ class NoOpTargetReader:
 class UIAReader:
     """Lecture via `uiautomation` (Windows, chargé paresseusement)."""
 
+    def __init__(self) -> None:
+        self.target_hwnd = 0  # HWND mémorisé lors de l'ouverture de la correction
+        self.last_diagnostic = "uia-non-appele"  # pour le journal, jamais le texte lui-même
+        # Coupe-circuit : après un premier blocage, on arrête de créer des
+        # threads COM qui ne reviennent jamais (retour terrain 06/12, 3e cas).
+        self.disabled = False
+
+    def _bounded(self, action: Any, timeout: float, fallback: Any) -> Any:
+        """Exécute un appel UIA dans un thread daemon avec un délai maximal.
+
+        Retour terrain 06/12 (deuxième blocage) : un appel COM sur Chromium peut
+        ne jamais revenir. `ctypes` libère le GIL pendant l'appel, donc le thread
+        GUI reste vivant ; le thread bloqué est daemon et n'empêche pas la sortie.
+        """
+        result: list[Any] = []
+        if self.disabled:
+            self.last_diagnostic = "uia-desactive-apres-timeout"
+            return fallback
+
+        def worker() -> None:
+            try:
+                import uiautomation
+            except ImportError:
+                return
+            initializer = getattr(uiautomation, "UIAutomationInitializerInThread", None)
+            context = initializer() if initializer is not None else contextlib.nullcontext()
+            try:
+                with context:
+                    result.append(action())
+            except Exception as e:  # diagnostic sans texte du document
+                self.last_diagnostic = f"uia-erreur:{type(e).__name__}"
+                result.append(fallback)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        thread.join(timeout)
+        if not result:
+            self.last_diagnostic = "uia-timeout"
+            self.disabled = True
+            return fallback
+        return result[0]
+
+    def _control(self, deep: bool = False) -> Any | None:
+        """Trouve le contrôle qui contient le texte, sans explorer l'arbre à chaque souffle.
+
+        `deep=False` (dictée) : uniquement la racine, avec les patrons simples.
+        `deep=True` (correction/recherche) : descente **bornée** vers un enfant
+        `Edit`/`Document`. Retour terrain 06/12 : `FindControl` sans limite
+        parcourait l'arbre Chromium d'OpenCode et figeait la transcription.
+        """
+        try:
+            import uiautomation
+        except ImportError:
+            self.last_diagnostic = "uia-indisponible"
+            return None
+        root: Any | None = None
+        if self.target_hwnd:
+            try:
+                root = uiautomation.ControlFromHandle(self.target_hwnd)
+            except Exception:
+                root = None
+        if root is None:
+            try:
+                root = uiautomation.GetFocusedControl()
+            except Exception:
+                root = None
+        if root is None:
+            self.last_diagnostic = "controle-introuvable"
+            return None
+        if self._full_text(root, allow_legacy=deep):
+            self.last_diagnostic = "racine-avec-texte"
+            return root
+        if not deep:
+            # Chemin chaud : jamais de descente UIA pendant la dictée.
+            self.last_diagnostic = "racine-sans-texte"
+            return root
+        # Parcours en largeur avec budget : 60 contrôles / 300 ms maximum.
+        control_types = getattr(uiautomation, "ControlType", None)
+        wanted = {
+            value
+            for name in ("EditControl", "DocumentControl")
+            if (value := getattr(control_types, name, None)) is not None
+        }
+        deadline = time.perf_counter() + 0.30
+        queue: list[Any] = [root]
+        visited = 0
+        while queue and visited < 60 and time.perf_counter() < deadline:
+            candidate = queue.pop(0)
+            visited += 1
+            control_type = getattr(candidate, "ControlType", None)
+            if control_type in wanted and self._full_text(candidate, allow_legacy=True):
+                self.last_diagnostic = f"descendant-avec-texte-{visited}"
+                return candidate
+            try:
+                queue.extend(candidate.GetChildren())
+            except Exception:
+                continue
+        self.last_diagnostic = f"descendant-introuvable-{visited}"
+        return root
+
     @staticmethod
-    def _full_text(control: Any) -> str:
-        """Lit le texte complet du contrôle via ValuePattern, puis TextPattern."""
+    def _full_text(control: Any, allow_legacy: bool = True) -> str:
+        """Lit le texte via ValuePattern, TextPattern, puis MSAA si autorisé.
+
+        Le pont MSAA est désactivé sur le chemin chaud de la dictée : sur une
+        fenêtre Chromium il peut bloquer le thread STT pendant des secondes.
+        """
         try:
             text = str(control.GetValuePattern().Value or "")
             if text:
                 return text
-        except (AttributeError, RuntimeError):
+        except (AttributeError, RuntimeError, TypeError):
             pass
         try:
-            return str(control.GetTextPattern().DocumentRange.GetText(-1) or "")
+            text = str(control.GetTextPattern().DocumentRange.GetText(-1) or "")
+            if text:
+                return text
+        except Exception:
+            pass
+        if not allow_legacy:
+            return ""
+        # Scintilla (Notepad++) expose souvent son texte uniquement via MSAA.
+        try:
+            return str(control.GetLegacyIAccessiblePattern().Value or "")
         except Exception:
             return ""
 
-    def _focused(self) -> Any | None:
-        try:
-            import uiautomation
-        except ImportError:
-            return None
-        try:
-            return uiautomation.GetFocusedControl()
-        except Exception:
-            return None
+    def read(self, deep: bool = False) -> TargetText | None:
+        """Lecture publique, toujours bornée dans le temps (06/12)."""
+        timeout = 1.0 if deep else 0.4
+        return self._bounded(lambda: self._read_impl(deep), timeout, None)
 
-    def read(self) -> TargetText | None:
-        """Lit la valeur du contrôle focalisé ; retourne `None` si indisponible."""
-        control = self._focused()
+    def _read_impl(self, deep: bool = False) -> TargetText | None:
+        """Lit la valeur du contrôle cible ; `deep` active la descente bornée.
+
+        Appelée à chaque souffle avec `deep=False` : aucun parcours UIA coûteux.
+        L'ouverture de la correction appelle `deep=True` (hors chemin chaud).
+        """
+        control = self._control(deep=deep)
         if control is None:
             return None
         try:
             text = self._full_text(control)
             if not text:
                 return None
-            caret = -1
-            # Le curseur exact nécessite un TextRange ; en prototype on se
-            # contente de la fin de texte (le cas usuel de la dictée).
+            caret = len(text)  # repli : curseur en fin de texte (cas usuel)
             try:
-                if control.GetTextPattern().GetSelection():
-                    caret = len(text)
-            except (AttributeError, RuntimeError):
+                pattern = control.GetTextPattern()
+                ranges = pattern.GetSelection()
+                if ranges:
+                    selected = str(ranges[0].GetText(-1) or "")
+                    # Le texte après la sélection est suffixe du document : on
+                    # en déduit la position du curseur sans API propriétaire.
+                    if selected and text.endswith(selected):
+                        caret = len(text) - len(selected)
+                    elif not selected:
+                        caret = len(text)
+            except (AttributeError, RuntimeError, TypeError):
                 pass
+            # On ne renvoie que les 400 caractères AVANT le curseur : c'est le
+            # seul contexte utile à la typographie et au prompt Whisper.
+            excerpt = text[max(0, caret - 400) : caret]
             window = str(getattr(control, "Name", "") or "")
-            return TargetText(text=text[-400:], caret=min(caret, len(text)), window=window)
+            return TargetText(text=excerpt, caret=len(excerpt), window=window)
         except Exception:
             return None
 
     def find(self, text: str) -> list[Span]:
+        """Recherche publique d'occurrences, bornée dans le temps (06/12)."""
+        return self._bounded(lambda: self._find_impl(text), 1.0, [])
+
+    def _find_impl(self, text: str) -> list[Span]:
         """Trouve toutes les occurrences (insensibles à la casse), plafonnées à 50."""
         if not text or not text.strip():
             return []
-        control = self._focused()
+        control = self._control(deep=True)
         if control is None:
             return []
         full = self._full_text(control)
@@ -139,8 +270,12 @@ class UIAReader:
         return spans
 
     def select(self, span: Span) -> bool:
+        """Sélection publique, bornée dans le temps (06/12)."""
+        return self._bounded(lambda: self._select_impl(span), 1.0, False)
+
+    def _select_impl(self, span: Span) -> bool:
         """Sélectionne l'occurrence dans le document via TextPattern."""
-        control = self._focused()
+        control = self._control(deep=True)
         if control is None:
             return False
         try:
@@ -157,8 +292,12 @@ class UIAReader:
             return False
 
     def selected_text(self) -> str:
+        """Lecture de la sélection, bornée dans le temps (06/12)."""
+        return self._bounded(lambda: self._selected_text_impl(), 0.5, "")
+
+    def _selected_text_impl(self) -> str:
         """Texte actuellement sélectionné dans le document cible."""
-        control = self._focused()
+        control = self._control(deep=True)
         if control is None:
             return ""
         try:
@@ -168,8 +307,12 @@ class UIAReader:
             return ""
 
     def replace(self, span: Span, new_text: str) -> bool:
+        """Remplacement public, borné dans le temps (06/12)."""
+        return self._bounded(lambda: self._replace_impl(span, new_text), 1.0, False)
+
+    def _replace_impl(self, span: Span, new_text: str) -> bool:
         """Remplace la plage par `new_text` via ValuePattern (prototype : texte brut)."""
-        control = self._focused()
+        control = self._control(deep=True)
         if control is None:
             return False
         try:

@@ -38,8 +38,94 @@ def test_uia_reader_lit_la_valeur_du_controle_focalise(monkeypatch):
     )
     result = UIAReader().read()
     assert result == TargetText(
-        text="Bonjour le monde", caret=-1, window="Dicté de test.txt - Notepad++"
+        text="Bonjour le monde",
+        caret=len("Bonjour le monde"),
+        window="Dicté de test.txt - Notepad++",
     )
+
+
+def test_uia_descend_dans_un_controle_edit_fils(monkeypatch):
+    """Notepad++/Chromium n'exposent pas ValuePattern sur la racine fenêtre."""
+    child = SimpleNamespace(
+        GetValuePattern=lambda: SimpleNamespace(Value="texte tapé à la main"),
+        GetTextPattern=lambda: SimpleNamespace(
+            DocumentRange=SimpleNamespace(GetText=lambda _n: "texte tapé à la main"),
+            GetSelection=lambda: [],
+        ),
+        Name="edit",
+        ClassName="Edit",
+        ControlType=1,
+    )
+    root = SimpleNamespace(
+        GetValuePattern=lambda: (_ for _ in ()).throw(AttributeError("pas de Value")),
+        GetTextPattern=lambda: (_ for _ in ()).throw(AttributeError("pas de Text")),
+        GetLegacyIAccessiblePattern=lambda: (_ for _ in ()).throw(AttributeError("pas de MSAA")),
+        GetChildren=lambda: [child],
+        Name="Notepad++",
+        ClassName="Scintilla",
+    )
+    fake = SimpleNamespace(
+        GetFocusedControl=lambda: root,
+        ControlType=SimpleNamespace(EditControl=1, DocumentControl=2),
+        FindControl=lambda _root, compare, maxDepth: child if compare(child, 1) else None,
+    )
+    monkeypatch.setitem(sys.modules, "uiautomation", fake)
+    reader = UIAReader()
+    result = reader.read(deep=True)
+    assert result is not None
+    assert result.text == "texte tapé à la main"
+    assert reader.last_diagnostic.startswith("descendant-avec-texte")
+
+
+def test_lecture_par_souffle_ne_parcours_pas_l_arbre_uia(monkeypatch):
+    """06/12 : l'exploration Chromium figeait la transcription dès la première parole."""
+    root = SimpleNamespace(
+        GetValuePattern=lambda: SimpleNamespace(Value=""),
+        GetTextPattern=lambda: SimpleNamespace(
+            DocumentRange=SimpleNamespace(GetText=lambda _n: ""), GetSelection=lambda: []
+        ),
+        GetLegacyIAccessiblePattern=lambda: (_ for _ in ()).throw(
+            AssertionError("MSAA ne doit pas etre appele pendant la dictée")
+        ),
+        GetChildren=lambda: (_ for _ in ()).throw(
+            AssertionError("GetChildren ne doit pas etre appele pendant la dictée")
+        ),
+        Name="OpenCode",
+        ClassName="Chrome_WidgetWin_1",
+        ControlType=1,
+    )
+    fake = SimpleNamespace(
+        GetFocusedControl=lambda: root,
+        FindControl=lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("FindControl ne doit pas etre appele pendant la dictée")
+        ),
+        ControlType=SimpleNamespace(EditControl=1, DocumentControl=2),
+    )
+    monkeypatch.setitem(sys.modules, "uiautomation", fake)
+    reader = UIAReader()
+    assert reader.read() is None
+    assert reader.last_diagnostic == "racine-sans-texte"
+
+
+def test_appel_uia_borne_rend_la_main_et_le_diagnostic():
+    """06/12 : un appel COM bloqué ne doit jamais figer la fenêtre de correction."""
+    import time
+
+    reader = UIAReader()
+    result = reader._bounded(lambda: time.sleep(0.3) or "texte", 0.05, "repli")
+    assert result == "repli"
+    assert reader.last_diagnostic == "uia-timeout"
+
+
+def test_coupe_circuit_apres_un_timeout():
+    """Après un blocage UIA, on ne crée plus de thread COM qui ne revient pas."""
+    import time
+
+    reader = UIAReader()
+    assert reader._bounded(lambda: time.sleep(0.3), 0.05, "repli") == "repli"
+    assert reader.disabled is True
+    assert reader.read() is None
+    assert reader.last_diagnostic == "uia-desactive-apres-timeout"
 
 
 def test_uia_reader_sans_controle_retourne_rien(monkeypatch):
@@ -87,10 +173,13 @@ def test_uia_trouve_occurrences_et_remplace(monkeypatch):
         GetTextPattern=lambda: pattern,
         Name="document.txt",
     )
-    monkeypatch.setitem(
-        sys.modules, "uiautomation", SimpleNamespace(GetFocusedControl=lambda: control)
+    fake = SimpleNamespace(
+        GetFocusedControl=lambda: control,
+        ControlFromHandle=lambda hwnd: control,
     )
+    monkeypatch.setitem(sys.modules, "uiautomation", fake)
     reader = UIAReader()
+    reader.target_hwnd = 12345
     spans = reader.find("alpha")
     assert [(s.start, s.end) for s in spans] == [(0, 5), (6, 11)]
     assert reader.select(spans[1]) is True

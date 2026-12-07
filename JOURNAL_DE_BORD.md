@@ -4,6 +4,147 @@
 
 ---
 
+### 55. « Nouveau paragraphe » sans envoyer le message dans les chats (06/12 nuit)
+
+- **Demande** : dans le chat OpenCode, `Entrée` valide/envoie le message ; l'utilisateur veut insérer un retour chariot sans l'envoi.
+- **Implémentation** : `injector.py` ajoute `VK_SHIFT`, `CHAT_WINDOW_CLASSES` (`Chrome_WidgetWin_1/0`, `MozillaWindowClass`), `is_chat_window_class()` et `_make_shift_enter_events()` (Maj↓, Entrée↓, Entrée↑, Maj↑). `ShadowBuffer._send_text()` utilise ces événements pour `\n` uniquement sur une classe de chat, et force le chemin SendInput pour ces fenêtres ; l'Éditeur classique garde `Entrée` simple. Statistique `newline_mode` ajoutée au journal, aide mise à jour.
+- **Validation** : 41 tests ciblés verts (dont chat vs Scintilla, 4 événements Maj+Entrée, non-régression des remplacements), ruff vert. **Aucune suite complète** (consigne utilisateur). À tester au terrain.
+
+### 54. Duplication par « Corriger X » et écrasement du message par la grammaire : même défaut de remplacement (06/12 nuit)
+
+- **Retour utilisateur** : deux messages dictés ; le premier effacé ; le second « quasiment effacé » après application d'un segment puis acceptation d'une correction grammaticale, avec duplication du début du message.
+- **Diagnostic journaux** : 17:38:28 `replace_last_n` **removed=1** mais `text` = tout le message (duplication). 17:33:27 suggestion « car → , car » → `removed=8`, `count=8`, `text` = les 8 souffles concaténés (texte écrasé). Cause commune : on construisait le texte corrigé depuis `context` = la phrase entière, tandis que `replace_last_n()` n'effaçait qu'un sous-ensemble de souffles ; ou bien on effacait 8 souffles du ShadowBuffer alors que l'utilisateur avait tapé du texte entre eux, perdu à la réinjection.
+- **Correctif structurel** (`services/correction.py`) : `_tail_replacement(segments, start, end, replacement)` calcule le **plus petit suffixe de souffles** contenant la plage visée et renvoie `(count, prefix, suffix)` ; le texte injecté est toujours `prefix + nouveau + suffix`, donc exactement la queue effacée. Appliqué à `correct_target()` (repli ShadowBuffer, y compris phonétique) et à `_grammar_fixes()` (plus de réécriture de toute la phrase). `_perform_replacement()` utilise le triplet mémorisé au lieu de `context.replace(old_target, …)`.
+- **Validation** : 32 tests ciblés verts (dont « pas de double message », grammaire sur le premier souffle, remplacement exact), ruff vert. **Aucune suite complète** (consigne utilisateur). Le point « nouveau paragraphe = Maj+Entrée pour ne pas envoyer dans les chats » reste noté, non implémenté. Aucune issue fermée.
+
+### 53. RACINE du blocage de « Corriger ça » trouvée par capture de pile (06/12 nuit)
+
+- **Enquête** : l'utilisateur a laissé le processus bloqué en place (PID 18624). `py-spy dump --pid 18624 --nonblocking` (capture conservée dans `C:\Users\laure\AppData\Local\Temp\opencode\pyspy_stuck.txt`) montre le thread `PhenixSTTWorker` dans :
+  `_is_own_window()` → `_remember_correction_target()` → `open_correction_for_last()` → `_handle_open_correction()` → `dispatch_intent()`.
+- **Cause réelle** : `_is_own_window()` appelait `hud.winId()`, `correction_window.winId()` et `spelling_window.winId()` **depuis le thread STT**. Un appel Qt cross-thread attend le thread GUI sans garantie de retour. C'est pour cela que « Corriger X » fonctionnait : `correct_target()` n'appelle pas `_remember_correction_target()`. Les correctifs précédents (journal, UIA, TTL) traitaient des symptômes différents ou des points d'arrêt illusoires (logs asynchrones).
+- **Correctif structurel** : `PhenixHUD.own_hwnds()` calcule les trois HWND une fois dans le thread GUI ; `_refresh_window_cache()` (appelé au démarrage et par le timer watchdog, donc GUI) alimente `_own_hwnds`, `_foreground_hwnd`, `_foreground_title` et le cache du logger. Le thread STT ne lit plus que des entiers : `_is_own_window` est une comparaison d'ensemble, `_remember_correction_target` et `_update_reader_target_from_foreground` ne font plus aucun appel Win32/Qt. Aucun `winId()` ni `GetForegroundWindow()` depuis le worker.
+- **Validation** : 37 tests ciblés verts (dont un test qui échoue explicitement si `winId`/`GetForegroundWindow` sont appelés depuis le STT), smoke HUD offscreen, ruff vert. **Aucune suite complète** (consigne utilisateur). À tester au terrain ; aucune issue fermée.
+
+### 52. Sixième blocage 06/12 (17:07) — appel Win32 à chaque événement de log (06/12 nuit)
+
+- **Signalement** : « Même chose que précédemment » — la dictée passe, « Corriger ça » bloque encore. Processus **17240/8420** tués.
+- **Analyse** : les blocages successifs tombaient toujours sur un `log_action()` différent (selon l'étape atteinte). Or `InjectionTraceLogger.log_action()` appelait `GetForegroundWindow`/`GetWindowTextW` sur la fenêtre cible pour **chaque** événement (6+ par souffle). Sur une fenêtre Chromium occupée, cet appel Win32 peut bloquer le thread STT — ce qui explique que le point d'arrêt se déplace d'un test à l'autre. Les étapes étant écrites de façon asynchrone, la dernière ligne visible après un kill n'était pas fiable.
+- **Correctifs** : `_foreground_cached()` met le couple (HWND, titre) en cache **5 s** ; `log_action_now()` écrit une ligne **synchroniquement, sans appel Win32**, et `_stage()` l'utilise — la dernière étape survivra à un kill. 20 appels de log ne produisent plus qu'un seul appel Win32.
+- **Validation** : 18 tests ciblés verts, ruff vert. **Aucune suite complète lancée** : l'utilisateur a demandé de l'arrêter tant que ce bug n'est pas réglé. Aucune issue fermée.
+
+### 51. Cinquième blocage 06/12 (17:02) — relecture du journal à chaque souffle
+
+- **Signalement** : « Je tente une correction immédiatement après ce souffle. » dicté normalement, puis « Corriger ça » bloque encore. Processus **18816/11088** tués.
+- **Diagnostic** : les étapes fines passent `hallucination_raw/arb/checked`, puis s'arrêtent **avant `scoring_loaded`** : blocage dans `load_personal_vocabulary()` ou `load_choice_frequencies()`. Cause identifiée pour le second : le cache clé `(mtime, taille)` était invalidé à chaque `stt_stage` (chaque événement modifie le journal), donc le fichier de ~5 Mo était relu et reparsé à chaque souffle.
+- **Correctifs** : `load_choice_frequencies()` passe à un **cache TTL de 30 s** (une correction validée est prise en compte au plus tard 30 s après) ; `load_personal_vocabulary()` reçoit le même cache TTL. Tests adaptés pour simuler l'expiration.
+- **Validation** : 20 tests ciblés verts, ruff vert. Suite complète en cours. Aucune issue fermée.
+
+### 50. Quatrième blocage 06/12 (16:56) — filtre anti-hallucination saturé par un texte STT trop long
+
+- **Signalement** : « Ok », « Viens, Guille ! » dictés sans incident ; le souffle suivant (« Corriger ça » pour insérer une virgule) bloque à nouveau. Processus **15628/10088** tués.
+- **Diagnostic** : les étapes fines montrent `segment_start → target_read → transcribed → arbitrated`, puis **plus aucun `hallucination_checked`** : le blocage est dans `is_hallucination()` (normalisation NFKD + regex sur toute la chaîne). Hypothèse : Whisper a produit un texte de répétition très long sur cette commande.
+- **Correctifs** : `hallucination._fold()` ne traite plus que les **2 000 premiers caractères** ; le texte arbitré est borné à 2 000 caractères avec log `stt_text_capped` ; étapes `hallucination_raw` et `hallucination_arb` ajoutées pour séparer les deux appels au filtre.
+- **Validation** : 17 tests ciblés verts (dont texte de 80 000 caractères), ruff vert. Suite complète en cours. Aucune issue fermée.
+
+### 49. Troisième blocage 06/12 (16:41) — étapes fines, coupe-circuit UIA, cache des fréquences (06/12 nuit)
+
+- **Signalement** : dictée directe dans OpenCode sans problème ; ouverture de la fenêtre de correction et « Corriger ça » bloquent à nouveau (témoin transcription GPU, croix inactive). « Corriger le mot X » passe. Processus **5896/9704** tués.
+- **Diagnostic** : avec `stt_stage`, le souffle bloqué s'arrête à **16:41:17 juste après `arbitrated`**, avant `alternatives` et avant le routage — donc **pas** dans `open_correction_for_last()` elle-même, mais dans le traitement post-arbitrage (vérification hallucination / rerank / chargement des fréquences / nettoyage des alternatives).
+- **Correctifs** : étapes fines ajoutées (`hallucination_checked`, `scoring_loaded`, `reranked`, `processed`, `alternatives_ready`) et `transcription_stalled` journalise désormais `stage=_last_stage` — le prochain test dira exactement où ça s'arrête. Coupe-circuit `UIAReader.disabled` : après un premier `uia-timeout`, aucun nouveau thread COM n'est créé (le contexte vient alors du ShadowBuffer). `load_choice_frequencies()` met en cache le comptage du journal avec clé `(taille, mtime)` : une correction validée reste prise en compte, mais le fichier de 4,7 Mo n'est plus relu à chaque souffle.
+- **Remarque utilisateur (pas un nouveau test)** : dans l'ancien test, la fenêtre de correction s'était ouverte mais le témoin restait sur « transcription GPU » ; il repassait en « en écoute » à la fermeture. Cause : ouverture par **clic HUD**, chemin qui ne remettait pas l'état (seul le chemin vocal le faisait). Correctif : `_restore_listening_state()` appelé à l'ouverture/fermeture de la correction et dans « Corriger X », en respectant micro coupé/veille.
+- **Validation** : 37 tests ciblés verts (dont cache rafraîchi, coupe-circuit et état du témoin), ruff vert. Suite complète en cours. Aucune issue fermée.
+
+### 48. Mémoire de contexte inter-souffles sans lecture d'écran (06/12 soir)
+
+- **Demande** : l'utilisateur veut que l'application « se souvienne » qu'il y a un pluriel à accorder ou que le caractère précédent ne réclame pas d'espace — sans relire l'écran à chaque souffle (cause des deux blocages UIA).
+- **Implémentation** : `postprocess/context_memory.py` — `ContextMemory.observe()` remplace un état compact (6 derniers mots, dernier caractère non blanc, indice de pluriel) à partir du texte injecté ou du texte UIA **quand il est déjà disponible** ; détection du pluriel par déterminant ou forme -s dont le singulier existe dans Lexique383 (déjà embarqué), aucun étiqueteur, aucun appel système. `prompt_hint()` ajoute un indice court à l'`initial_prompt` via `build_contextual_prompt(hint=...)` ; `preceding_char()` sert de repli à `adapt_typography_to_target` quand UIA est muette (parenthèse tapée à la main, virgule). La mémoire est aussi mise à jour après chaque correction validée (`_remember_context`).
+- **Généralisation (demande suivante)** : ne pas se limiter à `-s` — `ContextMemory` croise Lexique383 et le dictionnaire MFA pour reconnaître **32 575 formes de pluriel** réelles, dont `-x` (`bijoux`), `-aux` (`chevaux`, `animaux`, `journaux`), `-eaux` (`eaux`). Genre déduit des déterminants (`la/une/cette` vs `le/un/ce`) puis de la famille d'accords. Nouveau module pur `postprocess/french_typography.py` (sources consultées 06/12 : guide OCDE, charte du Journal officiel, Imprimerie nationale via grammaire.org, Portail linguistique du Canada) : espace insécable avant `: ; ! ?`, `%`, `€`, guillemet fermant ; espace à l'intérieur des guillemets ; aucun espace autour de `@`, `/`, apostrophe, trait d'union ; ordinaux `1er/2e` soudés ; titres abrégés. `adapt_typography_to_target()` applique désormais ces règles à l'insertion, le reste reste un indice faible dans le prompt. Cache ~0,6 s une seule fois au démarrage ; aucun appel système.
+- **Garde-fou** : tout est en RAM ; aucun nouveau appel UIA/WIN32 sur le chemin chaud. 37 tests ciblés verts (pluriels irréguliers, genre, casse, `@`, `%`, guillemets, ordinaux, contextes spéciaux, prompt), ruff vert ; **suite complète 300 passed, 0 failed**. À valider au terrain : les espaces insécables insérés automatiquement peuvent surprendre et doivent être confirmés par l'utilisateur.
+
+### 47. Deuxième blocage 06/12 à l'ouverture de la correction — UIA borné par thread + watchdog (06/12 soir)
+
+- **Signalement** : nouvelle tentative avec l'app, 16:06–16:07 ; journal arrêté à **16:07:45** juste après « Je tente deux », avant même le `command_recognized` de « corriger le mot deux ». Témoin bloqué sur transcription GPU, croix inactive. Processus **14780/23324** tués à la demande de l'utilisateur (qui repasse à Dragon en attendant).
+- **Analyse** : l'ouverture de la correction appelle `target_reader.read(deep=True)` ; la descente UIA bornée à 60 nœuds/300 ms pouvait encore bloquer **dans un seul appel COM** sur Chromium. L'utilisateur rappelle que le contexte reste indispensable pour les accords automatiques : on ne le supprime pas, on le rend non bloquant.
+- **Correctifs** : `UIAReader._bounded()` exécute chaque appel UIA dans un thread **daemon** avec COM initialisé dans le thread et délai maximal (0,4 s en dictée, 1 s en correction/recherche/remplacement) ; retour `None`/`[]`/`False` + diagnostic `uia-timeout` au lieu d'un gel. Le contexte des accords vient de la lecture UIA **quand elle répond**, sinon du ShadowBuffer (`prompt_ctx`) — comportement inchangé pour l'utilisateur. `open_correction_for_last()` journalise `target_text_read_miss` avec le diagnostic, sans jamais écrire le texte du document.
+- **Diagnostic futur** : `main.py` journalise `stt_stage` (`segment_start`, `target_read`, `transcribed`, `arbitrated`, `alternatives`, `dispatch`) activable avec `PHENIX_TRACE_STAGES=0`. Watchdog Qt (`_check_transcription_watchdog`) : après 20 s sans nouvelle étape, log `transcription_stalled`, retour à « en écoute » et message — la croix reste utilisable.
+- **Validation** : 57 tests ciblés verts, ruff vert ; **suite complète 291 passed, 0 failed** (le wrapper shell a rapporté un code 1 sans aucun échec dans la sortie pytest). À re-tester au terrain ; aucune issue fermée. L'issue #35 (watchdog) reste ouverte et l'issue #31 (lecture UIA) reste ouverte.
+
+### 46. Bug bloquant 06/12 : transcription GPU figée, correctif UIA (06/12)
+
+- **Signalement** : l'utilisateur a dicté son message avec l'app ; témoin bloqué sur « transcription GPU » dès la première parole, croix inactive, application sans réponse. Il a demandé de la tuer : processus `pythonw.exe` **12028/24312** (`-m phenix_voice.main --mute`) terminés de force.
+- **Diagnostic** : `injection_trace.jsonl` s'arrête à **15:38:32** juste après `mic_state_changed` (muet → actif) ; aucun `target_read_miss`, aucune transcription, aucune exception → blocage **avant** `engine.transcribe()`, dans la lecture UIA ajoutée la veille. `UIAReader._control()` appelait `uiautomation.FindControl(root, …, maxDepth=6)` sur une fenêtre Chromium (OpenCode) : parcours d'arbre non borné, appels COM inter-threads et GIL/thread GUI bloqués.
+- **Correctif** (`os_control/target_reader.py`) : `read(deep=False)` sur le chemin chaud (racine + patrons simples, **jamais** de descente ni de MSAA), `read(deep=True)` uniquement à l'ouverture de la correction et pour « Corriger X » ; descente remplacée par un BFS **borné à 60 contrôles / 300 ms** via `GetChildren()`, avec garde sur l'absence de `ControlType` dans les fakes. `services/correction.py:179` passe `deep=True`. Complément : l'appel à `_update_reader_target_from_foreground()` a été retiré du chemin chaud (le HWND n'est plus lié qu'à l'ouverture de la correction, et est remis à 0 à sa fermeture) pour ne jamais appeler `ControlFromHandle` sur Chromium pendant la dictée.
+- **Prévention** : test `test_lecture_par_souffle_ne_parcours_pas_l_arbre_uia` — tout appel à `FindControl`/`GetChildren`/MSAA pendant la dictée échoue explicitement. 30 tests ciblés verts, puis **suite complète 287 passed, 0 failed** sur la version finale. À re-tester au terrain par l'utilisateur ; ne pas fermer d'issue avant son feu vert.
+
+- **Issues ouvertes pour les contributeurs (demande du 06/12)** : #28 faux positif « etc » → « Effacer ça », #29 hallucinations Whisper, #30 moteur phonétique des commandes + panneau trié, #31 lecture UIA du texte tapé + repli, #32 clic unique sur [Appliquer], #33 refus grammaire persistant, #34 doc « souffles longs », #35 watchdog anti-blocage. #19 (Linux) et #22 (macOS) restent **ouvertes** et ont reçu un commentaire de repérage pour Mathieu et l'ami avec un Mac (couches abstraites, `docs/ARCHITECTURE.md` §3.4, tests `PHENIX_SKIP_HARDWARE=1`). Aucune issue fermée sans test terrain. **Correction d'affichage** : les corps et titres de #19/#22 avaient perdu leurs accents à la création (texte passé en ASCII) ; réécrits en UTF-8 (`gh issue edit`) et vérifiés — aucune occurrence de mojibake sur les issues #19 à #35.
+
+### 45. Retour terrain 05/12 : refus de la grammaire, focus, rerank, UIA et homophones (05/12 soir)
+
+- **Diagnostic journaux** (`injection_trace.jsonl`, 05/12) : 178 `suggestions_shown`/289 avec `chosen == raw_stt` (ex. 18:15:44 « OK, ce message… ») ; 10 `direct_rerank` dont `@gmail.com → @gemmail.com` (10:20:57), `est … bancale → et … bancal` (18:24:24), `Une remarque → UN remarque` (18:34:03) ; 37 `grammar_check` sur le texte **dicté** avec **0** `target_text_read` ; « Sous-titrage Radio-Canada » encore injecté à 00:26:37 ; 72 `correction_retry`.
+- **Bouton « ✗ Refuser »** (`ui/hud.py`, `services/correction.py`) : chaque suggestion grammaticale a son bouton de refus, mémorisé dans `_rejected_grammar` (clé sans casse/accents) ; `_grammar_fixes()` filtre les refus et **limite l'application au dernier souffle** quand l'erreur y est (plus de phrase entière réécrite en majuscule) ; `_refresh_correction_after_apply()` ne rouvre que s'il reste un correctif accepté. Les suggestions purement casse (`Ok → OK`) sont écartées.
+- **Une seule validation** : cliquer un choix ne rouvre plus le panneau (cause du double clic) ; le focus est rendu au document dans **toutes** les branches de remplacement (ShadowBuffer, UIA, souffle simple) et `_remember_correction_target()` ignore désormais les fenêtres Phénix (HUD/correction/épellation). Le [Appliquer la correction] unique suffit ; rien n'est inséré au clic sur le choix.
+- **Rerank sécurisé** (`suggestion_scorer.py`) : marge 0,05 → **0,12**, refus des changements de mots-outils, d'adresses/URL, de chiffres et de casse initiale. `hallucination.py` rejette « Sous-titrage … Radio-Canada » avant injection et des alternatives ; les hypothèses identiques au texte source sont écartées.
+- **Lecture du texte tapé** (`os_control/target_reader.py`) : descente UIA vers les contrôles `Edit`/`Document` (`FindControl`, profondeur 6), repli `LegacyIAccessible.Value` pour Scintilla, curseur déduit de la sélection et extrait des 400 caractères **avant** le curseur ; `target_hwnd` renseigné avant chaque transcription et trace `target_read_miss` (diagnostic sans texte).
+- **Moteur d'homophones local** (`postprocess/homophones.py`) : index `prononciation → mots` construit depuis `corpus/french_mfa_ext.dict` (~105 000 mots, 0,37 s, cache), paires minimales `a/à`, `ou/où`, `son/sont`… ; variantes intégrées aux 9 hypothèses (badge **H**), et « Corriger le mot X » cherche désormais un homophone du texte dicté (`source=shadow-phonetic`) avec correspondance sur mots entiers (« son » ne trouve plus « sont » par sous-chaîne).
+- **Validation** : suite complète de jalon **286 passed, 0 failed** (258 avant + 28 tests) ; `ruff check` 0 erreur et `ruff format --check` vert (17 fichiers de dérive de format préexistants reformatés au passage). Un bug de handler (`self` au lieu de `ctrl` dans `_handle_dictation`) a été corrigé avant le second commit. Rien n'est fermé : chaque point reste **à tester au terrain** par l'utilisateur, notamment le clic unique, le refus de grammaire et la lecture du texte tapé dans Notepad++/OpenCode.
+
+### 44. Plausibilité branchée dans la dictée directe (05/12)
+
+- `choose_best_text()` ne remplace le texte Whisper que si une alternative dépasse le score principal d'au moins **0,05**, et jamais quand le filet DTW a déjà tranché une commande vitale.
+- Le lexique personnel, les fréquences de corrections validées, Grammalecte et le modèle bigramme sont chargés **une seule fois par souffle** et réutilisés pour le classement de la fenêtre de correction.
+- Journal `direct_rerank` (avant/après) pour mesurer l'impact au terrain. 19 tests ciblés verts, ruff 0 erreur. À valider par l'utilisateur.
+
+### 43. À tester au terrain + faux positif signalé (05/12)
+
+- L'utilisateur confirme que « Corriger le mot X » semble fonctionner approximativement ; à affiner après son test complet (ne pas fermer d'issue avant).
+- Faux positif à corriger plus tard : le mot **« etc »** et d'autres mots ont été reconnus comme la commande **« Effacer ça »**, ce qui efface le dernier souffle à tort. Piste : exiger une forme plus explicite ou vérifier la longueur/le contexte avant d'arbitrer en faveur de `SCRATCH_LAST`.
+- Retour 05/12 00:36 : pas d'amélioration perceptible des suggestions ; grammaticaux ~90 % hors sujet ; segment de correction paramétrée parfois en majuscule. **« Sous-titrage Société Radio-Canada »** identifié dans les logs depuis le 14/11 (encore à 00:26) : ce n'est **pas** un reste de code de développement mais une **hallucination connue de Whisper** sur du bruit/non-parole (VAD trop permissif). Piste : rejeter les segments sans parole confirmée plutôt qu'une liste de phrases.
+- Le modèle bigramme local devra aussi être exploité **au niveau de la dictée directe** (orienter les hypothèses Whisper, sans réécrire le texte sans validation).
+
+### 42. Chantier cœur : score contextuel + modèle local qui s'affine (04/12 soir)
+
+- `postprocess/suggestion_scorer.py` : score = 0,25 validité dictionnaire + 0,25 recouvrement avec le texte cible lu par UIA + 0,20 proximité avec le souffle + 0,10 fréquence des corrections validées + 0,20 modèle de langue local ; pénalité 0,12 sur les combinaisons.
+- `postprocess/language_model.py` : bigrammes locaux dans `user_data/language_model.json`, initialisés depuis `corrections_log.jsonl` + `replace_last_inject`, puis **uniquement** mis à jour sur validation explicite (`_observe_validated`). Jamais entraîné sur le brut du STT (les fautes laissées dans le fichier de test ne deviennent pas la vérité).
+- UI : grille 3×3 remplacée par une liste pleine largeur (retour « choix débordent »).
+- 26 tests ciblés verts, ruff 0 erreur. À valider au terrain avant toute fermeture.
+
+### 41. Homophonie « ça » / « chat » (04/12 soir)
+
+- Logs 23:19:56 : le STT a entendu « corriger ça », pas « corriger chat ». Nouvelle forme explicite **« Corriger le mot X »** qui lève l'ambiguïté ; « Corriger ça » reste la correction du dernier souffle.
+- Limite restante : le mot « chat » **tapé** dans le chat OpenCode n'est pas lisible par UIA (aucun `target_text_read`) ; le repli ne couvre que le texte dicté. À tester uniquement sur du texte dicté pour l'instant.
+- 27 tests ciblés verts, ruff 0 erreur. Aucune issue fermée.
+
+### 40. Réflexion sur la qualité des suggestions (04/12 soir)
+
+- `docs/REFLEXION_SUGGESTIONS.md` : taxonomie des erreurs (homophones, flexion/accord, acoustique, jargon, ponctuation), générateurs par type, score unifié avec apprentissage **uniquement sur validation explicite**, métrique top-3, et refonte UI (liste pleine largeur au lieu de la grille 3×3).
+- Aucun code modifié ; décision de priorité attendue de l'utilisateur. Ne pas fermer d'issue avant son test terrain.
+
+### 39. Retour terrain 04/12 soir — « Corriger X » et grammaire (à re-tester)
+
+- « Texte introuvable » : le lecteur UIA ne renvoie rien (aucun `target_text_read` dans les logs). Repli ajouté : chercher X dans le texte du ShadowBuffer (phrase en cours), retrouver les souffles chevauchés et réécrire la phrase sur validation.
+- Correction grammaticale : les boutons sont désactivés tant que la saisie manuelle dans le champ n'est pas validée, pour ne plus écraser le dernier souffle corrigé.
+- 48 tests ciblés verts, ruff 0 erreur. **Non fermé** : à valider au terrain avant de clore toute issue.
+
+### 38. Correctifs terrain « Corriger X » et focus (04/12 soir)
+
+- `focus_restore_failed` à 3 reprises alors que le focus était peut-être accordé : comparaison de `HWND` ctypes par **identité** → `_handle_value()` compare les valeurs numériques.
+- `ShowWindow`/`BringWindowToTop` retirés de `focus_window()` : ils pouvaient réduire/réordonner l'application cible (retour utilisateur).
+- « Corriger X » renvoyait « Texte introuvable » : le lecteur UIA lisait le contrôle **focalisé** (le HUD) au lieu du document. `UIAReader.target_hwnd` est renseigné depuis `_correction_target_hwnd` via `_bind_reader_target()`, avec `ControlFromHandle()` en priorité.
+- 27 tests ciblés verts, ruff 0 erreur.
+
+### 37. Dernières issues techniques fermées (04/12)
+
+- **#10** : `dictation_debug.jsonl` supprimé ; `session_trace.jsonl` est l'unique source (latence et alternatives incluses).
+- **#11** : `AsyncWriter` (file + thread dédié, handles réutilisés) pour `SessionTraceLogger` et `InjectionTraceLogger` ; purge WAV périodique (compteur en mémoire).
+- **#12** : `profile_executor` mono-thread : snapshot `avant_correction` puis sauvegarde de la règle, ordre garanti sans gel du GUI ; fermeture propre des writers/executor dans `shutdown()`.
+- Suite complète : **258 passed, 0 failed**, ruff 0 erreur. Issues ouvertes : 2 (portage uniquement).
+
+### 36. Issues #20 et #21 fermées (04/12)
+
+- **#20** : mode privé `PHENIX_PRIVATE=1` (erreurs seulement, ni texte ni WAV), purge `tools/purge_logs.py`, README : contenu des journaux et procédure.
+- **#21** : `tools/bench_hw.py` produit `logs/bench_hw.json` + `.md` (médiane 346,8 ms, p90 347,1 ms sur 4 segments), tableau de configurations honnête (« non vérifié » partout sauf la machine testée).
+- Suite complète de jalon : **254 passed, 0 failed**, ruff 0 erreur. Issues ouvertes : 5.
+
 ### 35. Issues #14 et #15 fermées (04/12)
 
 - **#14** : DTW vectorisé par anti-diagonales avec choix automatique du chemin (double boucle sous 6000 cellules, vectorisé au-delà) ; identité stricte des distances vérifiée ; `tools/bench_dtw.py` mesure le gain (x1,7 sur 120x125).
