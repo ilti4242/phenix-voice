@@ -10,9 +10,13 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass
+
+from phenix_voice.os_control.injector import _make_unicode_events, _send_inputs
+from phenix_voice.postprocess.homophones import similar_sounding
 from typing import Any, Protocol
 
 
@@ -41,6 +45,8 @@ class TargetTextReader(Protocol):
 
     def find(self, text: str) -> list[Span]: ...
 
+    def find_phonetic(self, text: str) -> list[Span]: ...
+
     def select(self, span: Span) -> bool: ...
 
     def selected_text(self) -> str: ...
@@ -60,6 +66,10 @@ class NoOpTargetReader:
 
     def find(self, text: str) -> list[Span]:
         """Aucune occurrence sans UI."""
+        return []
+
+    def find_phonetic(self, text: str) -> list[Span]:
+        """Aucune occurrence approchée sans UI."""
         return []
 
     def select(self, span: Span) -> bool:
@@ -249,6 +259,27 @@ class UIAReader:
         """Recherche publique d'occurrences, bornée dans le temps (06/12)."""
         return self._bounded(lambda: self._find_impl(text), 1.0, [])
 
+    def find_phonetic(self, text: str) -> list[Span]:
+        """Recherche par sonorité dans le document, quand l'orthographe diffère."""
+        return self._bounded(lambda: self._find_phonetic_impl(text), 1.0, [])
+
+    def _find_phonetic_impl(self, text: str) -> list[Span]:
+        """Occurrences de mots proches à l'oreille (homophones ou distance courte)."""
+        if not text or not text.strip():
+            return []
+        control = self._control(deep=True)
+        if control is None:
+            return []
+        full = self._full_text(control)
+        spans: list[Span] = []
+        for match in re.finditer(r"[^\W_]+(?:['’][^\W_]+)*", full, re.UNICODE):
+            word = match.group(0)
+            if similar_sounding(word, text.strip()):
+                spans.append(Span(match.start(), match.end(), word))
+            if len(spans) >= 20:
+                break
+        return spans
+
     def _find_impl(self, text: str) -> list[Span]:
         """Trouve toutes les occurrences (insensibles à la casse), plafonnées à 50."""
         if not text or not text.strip():
@@ -311,14 +342,24 @@ class UIAReader:
         return self._bounded(lambda: self._replace_impl(span, new_text), 1.0, False)
 
     def _replace_impl(self, span: Span, new_text: str) -> bool:
-        """Remplace la plage par `new_text` via ValuePattern (prototype : texte brut)."""
-        control = self._control(deep=True)
-        if control is None:
+        """Remplace la plage sélectionnée en tapant le texte, sans reconstruire le document.
+
+        `ValuePattern.SetValue()` réécrivait tout le contrôle et replaçait le
+        curseur au début (retour terrain 08/12). On sélectionne d'abord la plage
+        via TextPattern, puis on envoie les caractères avec SendInput : le
+        curseur reste naturellement après le texte inséré et la mise en forme
+        du document est préservée.
+        """
+        if not self._select_impl(span):
             return False
         try:
-            full = self._full_text(control)
-            updated = full[: span.start] + new_text + full[span.end :]
-            return bool(control.GetValuePattern().SetValue(updated))
+            events: list[Any] = []
+            for character in new_text:
+                raw = character.encode("utf-16-le")
+                for index in range(0, len(raw), 2):
+                    code_unit = int.from_bytes(raw[index : index + 2], byteorder="little")
+                    events.extend(_make_unicode_events(code_unit))
+            return _send_inputs(events) == len(events)
         except Exception:
             return False
 

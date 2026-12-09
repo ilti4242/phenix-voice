@@ -10,12 +10,15 @@ aveugle : les poids sont constants, seules les données viennent de l'utilisateu
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 import unicodedata
 from collections import Counter
 from pathlib import Path
 from typing import Callable
+
+from phenix_voice.postprocess.dragon_vocab import is_known_word
 
 _WORD_RE = re.compile(r"[A-Za-zÀ-ÿŒœÆæ]+(?:['’][A-Za-zÀ-ÿŒœÆæ]+)*")
 _EMAIL_RE = re.compile(r"\S*@\S+|\bwww\.\S+|\bhttps?://\S+", re.IGNORECASE)
@@ -67,6 +70,10 @@ def load_choice_frequencies(log_path: str | Path = "logs/injection_trace.jsonl")
     validée est donc prise en compte au plus tard 30 s après.
     """
     frequencies: Counter[str] = Counter()
+    # Retour 08/12 : les corrections validées avec l'ancien système ne sont
+    # pas fiables. Leur fréquence n'alimente le score que sur activation.
+    if os.environ.get("PHENIX_USE_VALIDATED_CORRECTIONS", "0") != "1":
+        return frequencies
     path = Path(log_path)
     if not path.exists():
         return frequencies
@@ -106,7 +113,11 @@ def score_candidate(
         return 0.0
     personal = {_key(w) for w in personal_words}
     freq = frequencies or Counter()
-    valid_ratio = sum(1.0 for w in words if _key(w) in personal or is_valid(w)) / len(words)
+    # Un mot reconnu par le vocabulaire Dragon est considéré valide même si
+    # Grammalecte ne le connaît pas (signal faible, jamais de suppression).
+    valid_ratio = sum(
+        1.0 for w in words if _key(w) in personal or is_valid(w) or is_known_word(w)
+    ) / len(words)
     context_words = {_key(w) for w in _words(context)}
     overlap = sum(1.0 for w in words if _key(w) in context_words) / len(words)
     longest = max(len(alternative), len(base), 1)

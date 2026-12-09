@@ -56,6 +56,7 @@ from phenix_voice.postprocess.suggestion_origins import (
     sort_by_origin,
 )
 from phenix_voice.postprocess.suggestion_metrics import exclude_seen
+from phenix_voice.postprocess.strict_lexicon import missing_words, repair_text
 from phenix_voice.postprocess.suggestion_scorer import (
     choose_best_text,
     load_choice_frequencies,
@@ -172,11 +173,13 @@ class PhenixVoiceController(CorrectionMixin, MicStateMixin):
 
         # État du volet de correction Phase 2
         self._correction_open = False
-        self._learn_on_correction = (
-            True  # True = Corriger & Apprendre (LoRA), False = Annuler sans apprendre
-        )
+        # Retour 08/12 : les corrections validées avec le système actuel ne
+        # sont pas fiables pour un futur fine-tuning. On n'apprend QUE sur
+        # activation explicite (bouton, ou PHENIX_LEARN_ON_CORRECTION=1).
+        self._learn_on_correction = os.environ.get("PHENIX_LEARN_ON_CORRECTION", "0") == "1"
         self._help_visible = False
         self._pending_correction_text = ""
+        self._pending_correction_count = 1  # souffles visés par une proposition grammaticale
         self._uia_correction_span = None  # plage UIA en cours de correction (« Corriger X »)
         self._shadow_correction = None  # repli « Corriger X » sur le texte dicté
         self._seen_alternatives: set[str] = set()  # évite de re-proposer la même hypothèse au redit
@@ -221,7 +224,11 @@ class PhenixVoiceController(CorrectionMixin, MicStateMixin):
         self.grammar_checker = build_grammar_checker()
         # Modèle de langue local : base générale + affinage sur corrections validées.
         self.language_model = LocalLanguageModel()
-        self.language_model.seed(validated_sentences())
+        # Les phrases validées avec l'ancien système de correction sont mises
+        # en quarantaine : on ne les réinjecte dans le modèle que sur décision
+        # explicite, après amélioration du système de correction.
+        if os.environ.get("PHENIX_USE_VALIDATED_CORRECTIONS", "0") == "1":
+            self.language_model.seed(validated_sentences())
         self.processor = HybridPunctuationProcessor(enable_strict_dictionary=strict_dictionary)
         self.protector = AcousticCommandProtector()
         self.engine: WhisperDirectMLEngine | None = None
@@ -603,6 +610,16 @@ class PhenixVoiceController(CorrectionMixin, MicStateMixin):
                         arbitrated = replace(arbitrated, best_text=chosen)
                 self._stage("reranked")
 
+                # Mode strict : on tente d'abord un rabattement GENERAL sur une
+                # forme connue proche (vergule -> virgule). Aucun cas écrit à la
+                # main : la règle pondère distance, sonorité et origine du mot.
+                strict = bool(getattr(self.arbitrator, "enable_strict_dictionary", False))
+                if strict:
+                    repaired, repairs = repair_text(arbitrated.best_text)
+                    if repairs:
+                        self.injection_logger.log_action("lexicon_repaired", count=len(repairs))
+                        arbitrated = replace(arbitrated, best_text=repaired)
+
                 if not arbitrated.best_text:
                     if not self.is_sleeping and not self.is_muted:
                         self.hud.set_state(MicState.LISTENING)
@@ -616,6 +633,21 @@ class PhenixVoiceController(CorrectionMixin, MicStateMixin):
                     previous_text=recent_ctx,
                 )
                 self._stage("processed")
+
+                # Mode strict opt-in (`--strict-dict`) : aucun mot inconnu n'est
+                # écrit. Les commandes restent traitées (elles ont leur propre
+                # vocabulaire) ; seule la dictée est filtrée.
+                if strict and processed.intent == VoiceIntentType.DICTATION:
+                    rejected = missing_words(arbitrated.best_text)
+                    if rejected:
+                        self.injection_logger.log_action("lexicon_rejected", count=len(rejected))
+                        self.hud.set_transcript(
+                            "",
+                            0.0,
+                            "[Mot inconnu — rien écrit. Dites « Mode épellation » pour l'ajouter]",
+                        )
+                        self.injection_logger.clear_segment_context()
+                        continue
 
                 # Alternatives de correction nettoyées avec les MÊMES règles que le
                 # texte dicté (ponctuation dictée, symboles, casse/espaces), choix
@@ -631,6 +663,8 @@ class PhenixVoiceController(CorrectionMixin, MicStateMixin):
                     # Retour terrain 05/12 : ni hallucination de sous-titrage, ni
                     # « correction » rigoureusement identique au texte dicté.
                     cleaned_alts = filter_hallucinations(cleaned_alts)
+                    if strict:
+                        cleaned_alts = [alt for alt in cleaned_alts if not missing_words(alt)]
                     cleaned_alts = [
                         alt
                         for alt in cleaned_alts

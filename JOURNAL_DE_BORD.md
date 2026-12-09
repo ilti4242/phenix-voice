@@ -4,6 +4,49 @@
 
 ---
 
+### 61. Quarantaine des corrections validées avec l'ancien système (08/12 soir)
+
+- **Demande** : l'utilisateur a dû valider une correction fausse pour avancer ; les corrections acceptées jusqu'ici ne reflètent donc pas forcément son intention. Il ne veut pas qu'elles alimentent un futur fine-tuning, et veut repartir de zéro après amélioration du système de correction. Un premier fine-tuning manuel avait pourtant rendu la reconnaissance acceptable, mais il ne peut plus corriger chaque erreur à la main.
+- **Mesure conservatoire** : `tools/quarantine_validated_corrections.py` déplace **221 fichiers** (`corrections_log.jsonl` + WAV + `language_model.json`) dans `user_data/corrections_learned/quarantine_20261208_175406/` et `language_model.quarantine_*.json`. Rien n'est supprimé, tout est réversible.
+- **Barrière logique** : apprentissage désactivé par défaut (`_learn_on_correction = PHENIX_LEARN_ON_CORRECTION=1`) et ouverture de la correction ne le réactive plus. `validated_sentences()` n'ensemence plus le modèle, `load_choice_frequencies()` renvoie un compteur vide et `_save_learned_correction_sample()` / `_observe_validated()` ne font rien, sauf `PHENIX_USE_VALIDATED_CORRECTIONS=1`. Les validations actuelles ne polluent donc plus rien.
+- **Validation** : 42 tests ciblés verts (dont défaut désactivé), ruff vert. Aucune suite complète lancée. Aucune issue fermée.
+
+### 60. Curseur après remplacement UIA et correction forcing une fausse validation (08/12 soir)
+
+- **Retour terrain** : après la première correction, le curseur revenait au début de la phrase. Le journal confirme un `uia_replacement_applied` à 17:00:09 : `ValuePattern.SetValue()` reconstruisait tout le document et remettait le curseur à zéro. L'utilisateur a aussi dû valider une correction fausse pour pouvoir avancer après un échec de « Corriger X » (le dernier événement exploitable est un `scratch` « Effacer ça » à 17:37:55, puis un clic).
+- **Correctif** : `TargetReader._replace_impl()` ne fait plus de `SetValue`. Il sélectionne la plage via TextPattern puis envoie les caractères avec `SendInput` : la mise en forme est conservée et le curseur reste après le texte inséré. Test adapté : on vérifie les événements envoyés et que `SetValue` n'est plus appelé.
+- **Reste ouvert** : l'échec de « Corriger X » qui oblige à valider une fausse correction n'est pas encore reproduit de façon déterministe (pas de `correction_target_found` correspondant dans le journal). À re-tester au terrain. 40 tests ciblés verts, ruff vert. Aucune suite complète lancée. Aucune issue fermée.
+
+### 59. Mode strict opt-in et issue #36 (08/12)
+
+- **Demande** : quand le vocabulaire sera fiable, Phénix ne doit plus jamais écrire de mot sans queue ni tête : au pire rien n'est écrit, et le mode épellation ajoute le nouveau mot au dictionnaire.
+- **Etat des lieux** : mesure sur 10 539 mots de `session_trace.jsonl` — **5,74 % d'occurrences inconnues** (605), surtout commandes (`effacez`, `corrigez`), erreurs STT (`vergule`, `fassez`) et bruit (`cough`). Le mode strict n'est donc pas active par defaut.
+- **Implementation** : `postprocess/strict_lexicon.py` réunit Dragon nettoyé + MFA + Lexique383 + personnel + vocabulaire des commandes. Sous `--strict-dict`, un mot inconnu déclenche d'abord un **rabattement général** (`best_replacement()`) : même initiale, longueur ±1, distance ≤1, pondération par proximité phonétique et origine (personnel/commande > Dragon > lexique), marge nette exigée sur le deuxième candidat — aucun cas particulier codé en dur. `vergule → virgule`, `corrisez → corrigez`, mais `sangnt` reste ambigu et est rejeté. Événements `lexicon_repaired` / `lexicon_rejected`. Alternatives inconnues filtrées ; commandes vitales exemptées ; `refresh()` recharge les caches après épellation/correction validée.
+- **Issue #36** ouverte pour la specification complete et les criteres de sortie (< 0,5 % d'inconnus, 660 entrees suspectes a verifier, tests terrain). Aucune suite complete lancee. Aucune issue fermee.
+
+### 58. Extraction du vocabulaire global Dragon par capture + OCR local (08/12)
+
+- **Demande** : l'utilisateur insiste pour obtenir le vocabulaire global affiché par l'éditeur Dragon, y compris les formes orales. L'UIA ne expose pas les éléments de la liste (`ListBox` owner-drawn, `LB_GETCOUNT = 0`), mais une capture montre un tableau lisible **Forme écrite / Forme orale**.
+- **Outil** : `tools/capture_dragon_vocab.py` — capture Win32 de la zone de liste, OCR **local** (`rapidocr_onnxruntime`, aucun envoi d'image), appariement des deux colonnes par coordonnée y, défilement par molette uniquement (aucun clic/frappe), sauvegarde tous les 50 pages dans `user_data/dragon_vocab_editor.json` (ignoré par Git), reprise possible après interruption. Première passe perdue faute de checkpoint ; script corrigé puis relancé.
+- **Résultat** : **77 969 paires** en ~4 850 pages (fichier 5,7 Mo), 73 916 formes écrites uniques. `tools/clean_dragon_vocab.py` croise l'OCR avec MFA/Lexique383/vocabulaire personnel : espaces parasites réparés, lettres doublées corrigées, **660 entrées suspectes signalées** (pas supprimées), 70 900 formes propres normalisées dans `user_data/dragon_vocab_clean.json`.
+- **Branchement prudent** : `postprocess/dragon_vocab.py` expose `is_known_word()` / `unknown_words()` ; `suggestion_scorer.score_candidate()` considère un mot connu de Dragon comme valide même si Grammalecte l'ignore. Ce n'est **pas** un filtre dur : l'échantillon montre des trous (« dragon », « écrit » absents de la capture), donc aucun mot n'est effacé sur cette seule base.
+- **Validation** : 12 tests ciblés verts (OCR UTF-16, réparation, normalisation, suspects exclus), ruff vert. Aucune suite complète lancée. Aucune issue fermée.
+- **Validation** : outil commité (`7e5fb42`), ruff vert. Aucune suite complète lancée. Aucune issue fermée.
+
+### 57. Vocabulaire Dragon : export global `.Top` examiné, liste personnelle importée (08/12)
+
+- **Demande** : l'utilisateur veut le vocabulaire **global** Dragon pour contraindre Whisper. Fichiers déposés dans Documents : `Général_-_BestMatch_Plus.Top` (42 631 168 octets), `.tog`, `.toi`, `.tot` (en-tête `DFILE v10`) et `.toc` (`dispatch.voc=42635623`). Ce sont des paquets binaires de vocabulaire pour l'outil de distribution Dragon — ni `bonjour`, ni `test` n'y apparaissent en ASCII/UTF-8/UTF-16. Le format est propriétaire/compacté ; on ne le redistribue pas et on ne le désassemble pas. L'aide locale confirme que seul l'export **« liste de mots et expressions personnalisés »** donne du TXT/XML lisible.
+- **Export personnel** : `Documents\expressions personnelles.xml` (XML UTF-16 avec BOM, 53 `<Word name="…">`, aucune propriété Écrit/Oral renseignée). Nouvel outil `tools/import_dragon_vocab.py` : détection BOM UTF-16/UTF-8, extraction des noms, aperçu par défaut, écriture avec `--apply` dans `user_data/dragon_vocab.json` (dossier ignoré par Git). 53 mots importés. `load_personal_vocabulary()` lit ce fichier : ces mots sont désormais protégés de Grammalecte et du filtre dictionnaire, sans forme orale inventée.
+- **Limite** : le vocabulaire global compilé reste indisponible pour Whisper ; on s'appuie sur Lexique383 + MFA pour le français général. 34 tests ciblés verts, ruff vert. **Aucune suite complète lancée**. Aucune issue fermée.
+
+### 56. Enquête CI et quatre correctifs de vocabulaire/correction (08/12)
+
+- **CI rouge alors que les tests locaux étaient verts** : `gh run view --log-failed` montre deux causes. (1) `test_pluriels_irreguliers` échoue sur « chevaux » car `corpus/french_mfa_ext.dict` est **ignoré par Git** : absent en CI, le croisement Lexique383/MFA ne connaît que les `-s`. (2) Trois tests DirectML lèvent `ONNXRuntimeError` : la variable `PHENIX_SKIP_HARDWARE=1` était positionnée dans le workflow mais **aucun test ne la lisait** (commentaire du workflow erroné).
+- **Correctifs CI** : ressource versionnée `src/phenix_voice/resources/pluriels_irreguliers.txt` (cheval/chevaux, eau/eaux, bijou/bijoux, journal/journaux…) chargée par `_known_plural_forms()` ; `shared_engine` est skippé quand `PHENIX_SKIP_HARDWARE=1`. Vérifié : `PHENIX_SKIP_HARDWARE=1 pytest test_phase1/2` → 10 passed, 3 skipped ; test dédié simulant l'absence du MFA au terrain.
+- **Quatre correctifs demandés** : (1) recherche phonétique **approchée** (`rough_phone_key`, `phonetic_distance`, `similar_sounding`) dans le ShadowBuffer et via `TargetReader.find_phonetic()` dans le document — « vergule » trouve « virgule », « vitement » trouve sa forme réelle ; (2) bouton **Refuser** toujours actif (seul « Appliquer » grammatical est désactivé quand le champ est sale) ; (3) bouton relibellé **« ➕ Ajouter au vocabulaire »** (le handler existant `add_spoken_form_from_correction` est connecté) ; (4) un clic sur une correction grammaticale **propose maintenant dans le champ** (`grammar_proposed`, `_pending_correction_count`) au lieu d'appliquer directement — la validation applique les bons souffles.
+- **Vocabulaire personnel** : `whisper` ajouté aux mots techniques ; `_grammar_fixes()` ignore toute suggestion dont le mot est dans le vocabulaire personnel. L'alignement mot↔morceau de WAV (éditeur de vocabulaire façon Dragon) reste un chantier à part : nécessite un alignement forcé MFA par mot, non implémenté ici.
+- **Validation** : 58 tests ciblés verts (CI simulée incluse), ruff vert. **Aucune suite complète lancée** (consigne utilisateur). Aucune issue fermée.
+
 ### 55. « Nouveau paragraphe » sans envoyer le message dans les chats (06/12 nuit)
 
 - **Demande** : dans le chat OpenCode, `Entrée` valide/envoie le message ; l'utilisateur veut insérer un retour chariot sans l'envoi.
