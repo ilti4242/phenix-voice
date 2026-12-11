@@ -4,6 +4,59 @@
 
 ---
 
+### 69. Fil d'accueil des Discussions (10/12)
+
+- Discussion **#47** créée dans la catégorie Announcements : « Bienvenue — point d'entrée pour les contributeurs ». Elle résume le projet (100 % local, AMD sans CUDA, GPLv3, < 25 % terminé), les fichiers de départ, les six catégories du forum, les vérifications avant PR (rebase, pytest en mode CI, ruff), la règle « aucune issue fermée avant test terrain » et l'interdiction de publier des données personnelles.
+- L'épinglage n'est pas disponible via l'API GraphQL (`pinDiscussion` n'existe pas) : à faire manuellement dans l'interface GitHub si l'utilisateur le souhaite.
+
+### 68. Merge de la PR #45 — éditeur de vocabulaire local (10/12)
+
+- La PR #45 de TheNinoDev (issue #44) a été mergée dans `main` : `c9ceb57`. Elle apporte l'éditeur local des formes orales/écrites, le bouton HUD « 📖 Vocabulaire », le champ forme orale libre dans la fenêtre de correction, l'import XML Dragon défensif et l'invalidation immédiate des caches.
+- Suite à un échange croisé, le commentaire redondant laissé sur la PR a été supprimé et remplacé par un court mot d'excuse ; l'auteur de la PR avait déjà fusionné `main` dans sa branche. Nouvelle CI verte sur Python 3.11 et 3.12 avant merge.
+- **Précision 10/12** : l'auteur de la PR est `TheNinoDev` (fork `TheNinoDev/phenix-voice`), pas Mathieu du forum (fork `ilti4242/phenix-voice`). La confusion a été corrigée publiquement sur la PR et dans la discussion #47.
+- Vérification locale après merge : 13/13 tests de l'éditeur verts. Aucune donnée personnelle publiée : les listes réelles restent dans `user_data/` (ignoré), la base commune est versionnée dans `resources/`.
+
+### 67. Enquête Quality Gate rouge et correction des tests flaky (10/12)
+
+- Constat : la CI est rouge sur la plupart de nos pushes depuis le 08/12, alors que ruff passe systématiquement. Les logs `gh run view --log-failed` montrent deux échecs **non déterministes**, qui passent isolément : `test_strict_lexicon::test_mots_inconnus_sont_signales` (`et` inconnu) et `test_async_logging::test_fenetre_avant_mise_en_cache_et_etape_synchrone` (`dispatch` absent 3 fois sur 5).
+- Causes : (1) un test simulant l'absence du dictionnaire MFA vide le cache partagé, et le lexique strict reconstruit ensuite sans MFA — `refresh()` vide maintenant aussi les caches MFA/Dragon, et le test force un refresh ; (2) `AsyncWriter.write_jsonl_now()` (thread GUI/STT) et le writer asynchrone écrivaient le même fichier sans verrou — ajout d'un `threading.Lock` dans `AsyncWriter`, y compris à la fermeture.
+- La PR #45 de TheNinoDev (issue #44) n'a aucun check CI car elle vient d'un fork : approbation des workflows requise. Son code est propre (ruff, 13 tests) et fusionne sans conflit avec `main`.
+- Règle rappelée par l'utilisateur : on ne peut pas exiger des contributeurs des tests que nos propres pushes ne passent pas. Correction committée ici pour rétablir la Quality Gate.
+
+### 66. Retour de test 09/12 : « vergule » sans hypothèse, faux positif « Effacer ça » (09/12 soir)
+
+- **Fichier** : `Dicté de test.txt` relu (procédure d'enregistrements réguliers pour pouvoir revenir en arrière). Journaux : à 17:46:53 « Éffasez ça ! » a déclenché `scratch_last` (faux positif connu #28) ; à 17:47:22 « Vergule demande-moi » a été injecté avec **`alternatives: []`**.
+- **Cause** : le générateur d'hypothèses ne savait traiter que les mots présents dans le dictionnaire MFA ; un mot inexistant n'a donc aucune clé phonémique et aucune variante.
+- **Correctif (#39)** : `homophones.closest_known_form()` applique le rabattement général déjà utilisé en mode strict (même initiale, longueur ±1, distance ≤1, sonorité, marge) ; une passe dédiée aux mots inconnus précède les familles génériques dans `homophone_variants()`. « Vergule demande-moi » propose maintenant « Virgule demande-moi » en premier.
+- Autres points notés : suggestion d'infinitif manquante pour « corriger » (Lemme Lexique383), suggestions Grammalecte à côté (« retourmais → retournais », « Brefce → Brefs »), bouton forme orale renommé (#44), qualité des hypothèses « peut-être légèrement améliorée », test arrêté là.
+- **Précision utilisateur** : « s'est point » devait donner « c'est. » — le mot dicté « point » est la ponctuation, pas le mot écrit. Deux défauts trouvés : (1) les formes apostrophiées étaient découpées en « s' » + « est », donc « c'est » ne pouvait pas être proposé ; (2) le MFA contient des déchets comme « soest », proposés comme hypothèses. Correctifs généraux : passe dédiée aux mots entiers apostrophiés, `is_real_word()` qui filtre par vocabulaire personnel/Dragon/Lexique383/Grammalecte (en coupant « c'est » en « c » + « est »), et bonus pour les mots de ponctuation dictée. « s'est point » propose maintenant « c'est point » en premier, sans « soest ».
+- **Cache** : `strict_lexicon.refresh()` vide aussi les caches MFA/Dragon (un test simulant l'absence du MFA pouvait sinon empoisonner le lexique strict).
+- 43 tests ciblés verts, ruff vert. Aucune suite complète lancée. Aucune issue fermée.
+
+### 65. Première tranche de #39 : indices de contexte dans le score des hypothèses (09/12)
+
+- Décision de l'utilisateur : attaquer d'abord les **souffles complets** (#39/#40) avant le découpage mot/audio (#42), en préparant dès maintenant des hypothèses à offsets caractère pour ne pas réécrire plus tard.
+- Implémentation : `ContextMemory.features()` expose `plural`, `feminine`, `sentence_start`, `special`, `last_char`. `score_candidate()` et `rank_alternatives()` acceptent `context_features` et appliquent un **bonus faible** (+0,03 pluriel, +0,02 féminin) ; `main.py` transmet les indices. Le texte injecté n'est pas modifié : seul l'ordre des propositions affichées change.
+- 22 tests ciblés verts, ruff vert. Aucune suite complète lancée. Aucune issue fermée.
+
+### 64. Sous-tâche #44 — éditeur de vocabulaire local (09/12)
+
+- L'utilisateur signale qu'il ne peut plus attribuer de forme orale : le bouton existe toujours mais a été renommé « ➕ Ajouter au vocabulaire », et son handler lie le dernier segment dicté au champ, sans saisie libre ni segment récent.
+- Comparaison avec l'éditeur Dragon (tableau Forme écrite / Forme orale) : hypothèse que la prononciation par défaut vient de l'orthographe + première correction, ce qui correspond à notre modèle `spoken_forms.json` + MFA.
+- **Issue #44 créée** sous #38 : éditeur local des paires orale→écrite (sans copier l'interface Dragon), visibilité des formes importées de Dragon et de l'OCR, rafraîchissement immédiat des caches, lien avec l'alignement mot/audio (#42). Aucun code modifié.
+
+### 63. Issue mère #38 et sous-tâches #39-#43 du chantier cœur (09/12)
+
+- **Demande** : regrouper le gros chantier en une issue avec des sous-tâches : hypothèses en dictée directe, propositions de correction, commandes de navigation/édition (liste non exhaustive), suggestions pour corrections paramétrées, critères de validation.
+- **Recherche** : aide Dragon locale consultée (`Content\\Correction`, `Content\\WorkingWithText`) — menu numéroté avec « Choisir N », « Épeler ça », « Rejouer ça », « Tout en maj », « Ajouter ça au vocabulaire », « Désélectionner ça », « Faire de ça une commande », limite 70 caractères ; commandes « Insérer avant/après », « Reprendre à », « Retour arrière <2-20> », « Effacer les <2-20> caractères/mots/lignes/paragraphes suivants/précédents/derniers », occurrences numérotées.
+- **Issues créées** : #38 (mère), #39 (hypothèses contextuelles), #40 (propositions de correction), #41 (navigation/édition), #42 (suggestions par mot via alignement MFA), #43 (banc et critères). Règle rappelée : aucune donnée validée avec l'ancien système pour l'apprentissage ; ne pas fermer avant test terrain. Aucun code modifié.
+
+### 62. Issue #37 — micro fine-tuning incrémental (09/12)
+
+- L'utilisateur confirme que l'enregistrement des corrections ne suffit pas : il faut lancer le tuning séparément, et il veut pouvoir faire un **micro-tuning** optionnel plutôt qu'un gros d'un coup, tout en gardant le gros possible.
+- Constat : `tools/lora_train.py` sait limiter (`--steps`, `--limit`, `--lr`) mais repart toujours du modèle de base ; aucun `--init-adapter`, et `stt/engine.py` ne charge pas d'adaptateur LoRA.
+- **Issue #37 ouverte** : manifeste propre fait uniquement des nouvelles corrections fiables, `--init-adapter`, dossiers versionnés, banc de comparaison avant activation, retour arrière, chargement derrière option CLI, aucun tuning automatique. Aucun code modifié sur ce point.
+
 ### 61. Quarantaine des corrections validées avec l'ancien système (08/12 soir)
 
 - **Demande** : l'utilisateur a dû valider une correction fausse pour avancer ; les corrections acceptées jusqu'ici ne reflètent donc pas forcément son intention. Il ne veut pas qu'elles alimentent un futur fine-tuning, et veut repartir de zéro après amélioration du système de correction. Un premier fine-tuning manuel avait pourtant rendu la reconnaissance acceptable, mais il ne peut plus corriger chaque erreur à la main.
